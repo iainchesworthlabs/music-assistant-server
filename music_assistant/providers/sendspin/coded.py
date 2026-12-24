@@ -271,6 +271,22 @@ def client_support(client: SendspinClient) -> iclforge_role.IclforgePlayerSuppor
     return support if isinstance(support, iclforge_role.IclforgePlayerSupport) else None
 
 
+def limit_chunk_size(
+    client: SendspinClient,
+    formats: list[SupportedAudioFormat] | None,
+    preferred: tuple[SendspinAudioFormat | None, AudioCodec | None],
+) -> tuple[SendspinAudioFormat | None, AudioCodec | None]:
+    """
+    Return the format to prefer for a client, see :func:`fit_chunk_limit`.
+
+    :param client: The client, whose coded role states the limit (if it has one).
+    :param formats: The formats the client lists, in its own priority order.
+    :param preferred: The (format, codec) MA would otherwise prefer.
+    """
+    support = client_support(client)
+    return fit_chunk_limit(formats or [], preferred, support.max_chunk_bytes if support else None)
+
+
 @dataclass(slots=True)
 class _Lane:
     """One variant's burst feed and the members it goes to."""
@@ -386,36 +402,6 @@ class CodedTap:
                     role.start_stream(DATA_TYPE, self._sample_rate)
         self._sender = asyncio.create_task(self._send_loop())
 
-    async def _prime(self) -> None:
-        """Wait until every lane has its first bursts ready, so none starts behind its slot."""
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + PRIME_TIMEOUT_S
-        while loop.time() < deadline:
-            if all(
-                lane.queue.qsize() >= PRIME_BURSTS or lane.demux_done or lane.error is not None
-                for lane in self._lanes
-            ):
-                return
-            await asyncio.sleep(0.02)
-        self._logger.warning(
-            "Coded lanes not primed after %.1f s: %s",
-            PRIME_TIMEOUT_S,
-            {lane.variant.value: lane.queue.qsize() for lane in self._lanes},
-        )
-
-    def _drop_client(self, lane: _Lane, client: SendspinClient, reason: str) -> None:
-        """Take one member out of a lane and give it the PCM channel (in the background)."""
-        if client not in lane.clients:
-            return
-        lane.clients.remove(client)
-        self._logger.error(
-            "Coded %s lane: %s dropped (%s). Switching it to PCM for the rest of the item.",
-            lane.variant.value,
-            client.client_id,
-            reason,
-        )
-        self._spawn(self._to_pcm([client]))
-
     def first_play_start_us(self, now_us: int, natural_floor_us: int = 0) -> int:
         """
         Return the play start to give the group's first commit.
@@ -496,6 +482,36 @@ class CodedTap:
                 self._logger.warning(
                     "%d coded task(s) did not stop within %.1f s", len(pending), CLOSE_TIMEOUT_S
                 )
+
+    async def _prime(self) -> None:
+        """Wait until every lane has its first bursts ready, so none starts behind its slot."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + PRIME_TIMEOUT_S
+        while loop.time() < deadline:
+            if all(
+                lane.queue.qsize() >= PRIME_BURSTS or lane.demux_done or lane.error is not None
+                for lane in self._lanes
+            ):
+                return
+            await asyncio.sleep(0.02)
+        self._logger.warning(
+            "Coded lanes not primed after %.1f s: %s",
+            PRIME_TIMEOUT_S,
+            {lane.variant.value: lane.queue.qsize() for lane in self._lanes},
+        )
+
+    def _drop_client(self, lane: _Lane, client: SendspinClient, reason: str) -> None:
+        """Take one member out of a lane and give it the PCM channel (in the background)."""
+        if client not in lane.clients:
+            return
+        lane.clients.remove(client)
+        self._logger.error(
+            "Coded %s lane: %s dropped (%s). Switching it to PCM for the rest of the item.",
+            lane.variant.value,
+            client.client_id,
+            reason,
+        )
+        self._spawn(self._to_pcm([client]))
 
     @staticmethod
     def _flush_sink(client: SendspinClient) -> None:

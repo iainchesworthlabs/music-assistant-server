@@ -121,7 +121,7 @@ from music_assistant.models.troubleshoot import PROBLEM_OUT_OF_SYNC, Troubleshoo
 from . import announce
 from .bridge_manager import evaluate_bridge_of, hand_static_delay_over
 from .bridge_role import BridgePlayerRole
-from .coded import CODED_ITEM_ADVANCE_DELAY_S, client_support, fit_chunk_limit
+from .coded import CODED_ITEM_ADVANCE_DELAY_S, limit_chunk_size
 from .constants import (
     BRIDGE_PREFIX,
     CONF_ACTION_SOURCE_INPUT_DISABLE,
@@ -2842,23 +2842,11 @@ class SendspinPlayer(SendspinBasePlayer):
         if player_role is None:
             return
         player_role.set_preferred_format(
-            *self._chunk_limited_format(player_role, self._session_sample_rate)
-        )
-
-    def _chunk_limited_format(
-        self, player_role: PlayerRoleProtocol, session_sample_rate: int | None
-    ) -> tuple[SendspinAudioFormat | None, AudioCodec | None]:
-        """
-        Return the client's format for a session, one whose chunks are no larger than it takes.
-
-        :param player_role: The player role of this client.
-        :param session_sample_rate: The sample rate the session follows, None for none.
-        """
-        support = client_support(self.api)
-        return fit_chunk_limit(
-            player_role.get_supported_formats() or [],
-            self._session_format(player_role, session_sample_rate),
-            support.max_chunk_bytes if support else None,
+            *limit_chunk_size(
+                self.api,
+                player_role.get_supported_formats(),
+                self._session_format(player_role, self._session_sample_rate),
+            )
         )
 
     def _played_session_format(
@@ -2871,7 +2859,11 @@ class SendspinPlayer(SendspinBasePlayer):
         :param session_sample_rate: The sample rate of the session.
         :return: The format and codec, or None for a client that lists no format.
         """
-        audio_format, codec = self._chunk_limited_format(player_role, session_sample_rate)
+        audio_format, codec = limit_chunk_size(
+            self.api,
+            player_role.get_supported_formats(),
+            self._session_format(player_role, session_sample_rate),
+        )
         if audio_format is not None and codec is not None:
             return audio_format, codec
         if (default := self._default_format(player_role)) is None:
