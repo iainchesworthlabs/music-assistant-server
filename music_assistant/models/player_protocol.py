@@ -952,6 +952,16 @@ class PlayerProtocol(ABC):
         return self._attr_end_of_item_advance_delay
 
     @property
+    def played_single_item(self) -> bool:
+        """
+        Return whether the player got its last item alone, whatever its playback method.
+
+        The queue then starts the next item after `end_of_item_advance_delay`, also when the
+        player is set to the continuous stream.
+        """
+        return False
+
+    @property
     def group_members(self) -> list[str]:
         """
         Return the group members of the player.

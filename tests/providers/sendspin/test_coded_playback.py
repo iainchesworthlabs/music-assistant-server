@@ -171,6 +171,7 @@ def test_the_queue_plays_on_after_a_coded_item(played_coded: bool, delay: float 
     player = SendspinPlayer.__new__(SendspinPlayer)
     player.playback_session = cast("Any", SimpleNamespace(played_coded=played_coded))
     assert player.end_of_item_advance_delay == delay
+    assert player.played_single_item is played_coded
     # a player without a playback session of its own is left alone
     assert "end_of_item_advance_delay" not in vars(SendspinBasePlayer)
 

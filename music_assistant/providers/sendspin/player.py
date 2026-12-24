@@ -1516,6 +1516,11 @@ class SendspinPlayer(SendspinBasePlayer):
         return super().end_of_item_advance_delay
 
     @property
+    def played_single_item(self) -> bool:
+        """Return whether the last item was sent coded, which a session does for one item only."""
+        return self.playback_session.played_coded
+
+    @property
     def default_playback_quality(self) -> PlaybackQuality:
         """Return the level of the codec the client picks itself, while the server sets none."""
         if (player_role := self._player_role) is not None and (

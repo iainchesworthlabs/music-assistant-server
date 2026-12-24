@@ -14,8 +14,8 @@ Each group member gets one of three variants, chosen from what its board states:
 
 Known limits of this first slice: the item is a single-item session (the queue starts the next item
 in a new one, and there is no crossfade), an E-AC-3 item that follows another item inside a PCM
-session is decoded like the rest of that session, seeking is frame accurate rather than sample accurate for the coded side, and members
-that join mid-item get PCM only.
+session is decoded like the rest of that session, seeking is frame accurate rather than sample
+accurate for the coded side, and members that join mid-item get PCM only.
 """
 
 from __future__ import annotations

@@ -317,6 +317,25 @@ def test_the_last_item_is_the_end_of_the_queue(player_kind: Callable[[], Any]) -
     rig.tasks.pop().close()
 
 
+@pytest.mark.parametrize("single_item", [True, False])
+async def test_a_continuous_player_that_got_one_item_alone_gets_the_next_one(
+    monkeypatch: pytest.MonkeyPatch, single_item: bool
+) -> None:
+    """A player set to the continuous stream is left alone, unless it got its item by itself."""
+    protocol = player_kinds.player_queue_set_to_continuous()
+    protocol._attr_end_of_item_advance_delay = DELAY
+    monkeypatch.setattr(type(protocol), "played_single_item", single_item)
+    rig = _Rig(protocol)
+
+    rig.stop()
+
+    if not single_item:
+        assert rig.tasks == []
+        return
+    await rig.wait()
+    cast("AsyncMock", rig.ctrl.play_index).assert_awaited_once_with(QUEUE_ID, 1)
+
+
 def test_a_player_whose_protocol_does_not_ask_for_it_is_left_alone() -> None:
     """Without the protocol asking for it, the queue keeps its hands off the player."""
     rig = _Rig(_player_queue_with_a_net(None))
