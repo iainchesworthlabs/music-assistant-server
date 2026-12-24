@@ -533,13 +533,6 @@ class SendspinBasePlayer(PlayerProtocol):
         return super().playback_methods - {PlaybackMethod.TRACK_BY_TRACK}
 
     @property
-    def end_of_item_advance_delay(self) -> float | None:
-        """Return a short delay after a coded item, whose session leaves the next one to the queue."""
-        if self.playback_session.played_coded:
-            return CODED_ITEM_ADVANCE_DELAY_S
-        return super().end_of_item_advance_delay
-
-    @property
     def uses_http_streaming(self) -> bool:
         """Return False: the audio is pushed to it over the Sendspin connection."""
         return False
@@ -1514,6 +1507,13 @@ class SendspinPlayer(SendspinBasePlayer):
                 self._sync_control_features(_supported_commands)
             elif (player_role := self._player_role) is not None:
                 self._sync_control_features(player_role.state_supported_commands)
+
+    @property
+    def end_of_item_advance_delay(self) -> float | None:
+        """Return a short delay after a coded item, whose session leaves the next one to the queue."""
+        if self.playback_session.played_coded:
+            return CODED_ITEM_ADVANCE_DELAY_S
+        return super().end_of_item_advance_delay
 
     @property
     def default_playback_quality(self) -> PlaybackQuality:

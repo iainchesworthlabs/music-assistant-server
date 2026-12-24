@@ -45,6 +45,7 @@ from music_assistant.providers.sendspin.bridge_role import (
 from music_assistant.providers.sendspin.coded import (
     CodedTap,
     build_coded_tap,
+    client_support,
     coded_role,
     resume_position_s,
 )
@@ -1226,16 +1227,18 @@ class SendspinPlaybackSession:
             )
             # the group this playback streams to, which stays behind when its leader leaves it
             group = self.player.api.group
-            self._restart_if_at_end(media)
-            # coded members change role before the group's first commit; the tap is None for
-            # an item (or group) that has no coded member
-            tap = self._coded_tap = await build_coded_tap(
-                self.player.logger,
-                group.clients,
-                self._item_streamdetails,
-                int(self._item_streamdetails.seek_position) if self._item_streamdetails else 0,
-            )
-            self._played_coded = tap is not None
+            # a group in which no member lists the coded role plays as if there were none
+            if any(client_support(client) is not None for client in group.clients):
+                self._restart_if_at_end(media)
+                # coded members change role before the group's first commit; the tap is None
+                # for an item that no member gets coded
+                tap = self._coded_tap = await build_coded_tap(
+                    self.player.logger,
+                    group.clients,
+                    self._item_streamdetails,
+                    int(self._item_streamdetails.seek_position) if self._item_streamdetails else 0,
+                )
+                self._played_coded = tap is not None
             push_stream = self._create_push_stream()
             push_stream.set_live_source(self._is_live_source(media))
             async with self._state_lock:
@@ -1815,11 +1818,12 @@ class SendspinPlaybackSession:
                     )
                 commit_called_us = push_stream.now_us()
                 try:
-                    commit_start_us = await push_stream.commit_audio(
-                        play_start_us=self._coded_play_start_us(push_stream, tap)
-                        if commit_count == 0
-                        else None
-                    )
+                    if tap is not None and commit_count == 0:
+                        commit_start_us = await push_stream.commit_audio(
+                            play_start_us=self._first_commit_play_start_us(push_stream, tap)
+                        )
+                    else:
+                        commit_start_us = await push_stream.commit_audio()
                 except StreamStoppedError:
                     # Stream stopped since it was replaced by another stream
                     self.player.logger.debug("Stopping commit loop due to stopped push stream")
@@ -1993,8 +1997,10 @@ class SendspinPlaybackSession:
                 with suppress(Exception):
                     # the clip of an announcement ends where the held track stands still
                     await group.stop(keep_progress=self.player.announcement_held())
-            elif not superseded and not group.has_active_stream and (
-                not self._cancel_requested or group is not self.player.api.group
+            elif (
+                not superseded
+                and not group.has_active_stream
+                and (not self._cancel_requested or group is not self.player.api.group)
             ):
                 # Nothing takes over from a playback that failed, or whose leader left the
                 # group, so its players would keep reporting playing without a stream. A cancel
@@ -2912,7 +2918,9 @@ class SendspinPlaybackSession:
 
     # -- Push stream -----------------------------------------------------------
 
-    def _coded_play_start_us(self, push_stream: PushStream, tap: CodedTap | None) -> int | None:
+    def _first_commit_play_start_us(
+        self, push_stream: PushStream, tap: CodedTap | None
+    ) -> int | None:
         """
         Return the explicit play start for the first commit of a session with coded members.
 
@@ -2922,7 +2930,7 @@ class SendspinPlaybackSession:
         :param push_stream: The stream of the running playback.
         :param tap: The coded tap of the running playback, if any.
         """
-        if tap is None:
+        if tap is None or self._timeline_start_us is not None:
             return None
         floor_us = push_stream._min_send_ahead_us()
         now_us = push_stream.now_us()
@@ -2942,10 +2950,10 @@ class SendspinPlaybackSession:
         :param natural: The item played to its end: the sinks play out what they hold. Any
             other end (stop, pause, new media, seek) has them flush at once.
         """
-        if self._coded_tap is tap:
-            self._coded_tap = None
         if tap is None:
             return
+        if self._coded_tap is tap:
+            self._coded_tap = None
         with suppress(Exception, TimeoutError):
             async with asyncio.timeout(_CODED_CLOSE_TIMEOUT_S):
                 await tap.close(flush=not natural)

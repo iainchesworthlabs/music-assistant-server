@@ -266,7 +266,9 @@ def flush_previous_stream(client: SendspinClient) -> None:
 
 def client_support(client: SendspinClient) -> iclforge_role.IclforgePlayerSupport | None:
     """Return the role support a client stated in its hello, if any."""
-    return getattr(client.info, f"{iclforge_role.FAMILY}_support", None)
+    info = getattr(client, "info", None)
+    support = getattr(info, f"{iclforge_role.FAMILY}_support", None)
+    return support if isinstance(support, iclforge_role.IclforgePlayerSupport) else None
 
 
 @dataclass(slots=True)
@@ -352,7 +354,7 @@ class CodedTap:
                 role = coded_role(client)
                 try:
                     if role is None:
-                        raise iclforge_role.RoleError("coded role not active")
+                        raise iclforge_role.RoleError("coded role not active")  # noqa: TRY301
                     try:
                         await role.wait_for_state(STATE_TIMEOUT_S)
                     except TimeoutError:
@@ -482,7 +484,7 @@ class CodedTap:
                         if flush:
                             self._flush_sink(client)
                         role.end_stream()
-                    except Exception as err:
+                    except Exception as err:  # noqa: BLE001
                         self._logger.warning(
                             "Ending the coded stream of %s failed: %r", client.client_id, err
                         )

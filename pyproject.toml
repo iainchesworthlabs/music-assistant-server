@@ -201,6 +201,11 @@ module = ["plexapi", "plexapi.*"]
 follow_imports = "skip"
 module = ["music_assistant.providers.sonic_analysis.vendored_clap.*"]
 
+[[tool.mypy.overrides]]
+# a verbatim copy too, but its types are used
+ignore_errors = true
+module = ["music_assistant.providers.sendspin.ma_role.*"]
+
 [tool.ruff.format]
 # Force Linux/macOS line endings
 line-ending = "lf"

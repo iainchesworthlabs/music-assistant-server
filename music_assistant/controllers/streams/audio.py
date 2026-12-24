@@ -2052,8 +2052,6 @@ class StreamsAudio:
         so volume normalization, fades, playback speed and the PCM buffer do not apply.
         Every chunk holds whole E-AC-3 access units.
 
-        TODO: the Sendspin coded role consumes this; nothing calls it yet.
-
         :param queue_item: The queue item, its streamdetails must be a passthrough candidate.
         :param seek_position: Start position in seconds.
         :raises AudioError: If the item cannot be passed through as a coded stream.
@@ -2061,7 +2059,7 @@ class StreamsAudio:
         streamdetails = queue_item.streamdetails
         if streamdetails is None or not is_coded_passthrough_candidate(streamdetails):
             raise AudioError(f"{queue_item.name} cannot be streamed as a coded stream")
-        assert streamdetails.path  # for type checking
+        assert isinstance(streamdetails.path, str)  # for type checking
         streamdetails.stream_error = False
         self.logger.getChild("queue_item_stream").log(
             VERBOSE_LOG_LEVEL,
