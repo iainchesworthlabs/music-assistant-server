@@ -15,7 +15,13 @@ from aiosendspin.models.types import AudioCodec as SendspinAudioCodec
 from aiosendspin.server.audio import AudioFormat as SendspinAudioFormat
 from aiosendspin.server.push_stream import MAIN_CHANNEL, PushStream, StreamStoppedError
 from aiosendspin.server.roles.player.v1 import PlayerV1Role
-from music_assistant_models.enums import ContentType, CrossfadeMode, MediaType, SpeakerChannel
+from music_assistant_models.enums import (
+    ContentType,
+    CrossfadeMode,
+    MediaType,
+    PlaybackState,
+    SpeakerChannel,
+)
 from music_assistant_models.errors import MusicAssistantError
 from music_assistant_models.media_items.audio_format import AudioFormat
 
@@ -24,6 +30,7 @@ from music_assistant.controllers.streams.audio import overlay_mixed_in
 from music_assistant.controllers.streams.audio_processing import get_media_session_id
 from music_assistant.helpers.audio import arriving_audio_format, iter_pcm_slices, resample_pcm_audio
 from music_assistant.helpers.ffmpeg import FFMpeg
+from music_assistant.helpers.passthrough import is_coded_passthrough_candidate
 from music_assistant.helpers.util import import_module_in_thread
 from music_assistant.models.media_capabilities import AudioSourceRefusedError
 from music_assistant.models.music_provider import ProviderStreamLimitError
@@ -34,6 +41,12 @@ from music_assistant.providers.sendspin.bridge_role import (
     BRIDGE_CHANNELS,
     BRIDGE_SAMPLE_RATE,
     BridgePlayerRole,
+)
+from music_assistant.providers.sendspin.coded import (
+    CodedTap,
+    build_coded_tap,
+    coded_role,
+    resume_position_s,
 )
 
 if TYPE_CHECKING:
@@ -91,6 +104,8 @@ _PRODUCER_SLICE_US = 100_000
 _PRODUCER_BACKLOG_SIZE = 64
 # Backpressure threshold: push stream sleeps when buffered audio exceeds this.
 _PRODUCER_BUFFER_LIMIT_US = 30_000_000
+# tearing the coded tap down must never hold the player's playback lock longer than this
+_CODED_CLOSE_TIMEOUT_S = 2.0
 # A source that hands its audio over just-in-time (StreamDetails.is_realtime) delivers only a
 # little faster than it plays, and on a queue that crossfades the streams controller holds the
 # end of its track back out of what it delivered beyond what the session read. So on such a
@@ -462,6 +477,11 @@ class SendspinPlaybackSession:
         self._members: set[str] = set()
         self._member_pipelines: dict[str, _MemberPipeline] = {}
         self._push_stream: PushStream | None = None
+        # sends the coded (undecoded) stream of the session's item to the members that take it
+        self._coded_tap: CodedTap | None = None
+        # whether the last started session sent its item coded, kept until the next one starts
+        self._played_coded = False
+        self._session_token: object | None = None
         self._playback_running = False
         self._producer_eof_sent = False
         self._timeline_start_us: int | None = None
@@ -571,6 +591,9 @@ class SendspinPlaybackSession:
             sent ahead in its place or the end of its audio was sent. Only replace_next_media
             or a restart from the current position plays it then.
         """
+        if self._played_coded:
+            # a coded session plays its one item, after which the queue starts the next one
+            return True
         if self._audio_ended:
             return False
         if (replacement := self._replacement) is not None:
@@ -650,6 +673,9 @@ class SendspinPlaybackSession:
         push_stream = self._push_stream
         if push_stream is None or not self.plays_audio:
             return None
+        if self._coded_tap is not None:
+            # the members with the coded stream would not hear what is mixed into the PCM
+            return None
         earliest_us, sent_until_us, resend = self._replaceable_audio(push_stream)
         # without audio to send again, it starts with the audio that is sent next
         start_us = resend[0].start_time_us if resend else sent_until_us
@@ -689,6 +715,15 @@ class SendspinPlaybackSession:
             self._announcement = None
             # also one that was not placed yet, which nothing waits for any longer then
             overlay.cancel()
+
+    @property
+    def played_coded(self) -> bool:
+        """
+        Return whether the running session, or the last one, sent its item as a coded stream.
+
+        Such a session plays a single item: the next one needs a session of its own.
+        """
+        return self._played_coded
 
     @property
     def pcm_format(self) -> AudioFormat:
@@ -768,6 +803,7 @@ class SendspinPlaybackSession:
         self._faded_in_offsets = set()
         self._next_media = None
         self._next_media_ready.clear()
+        self._played_coded = False
         self.playback_task = asyncio.create_task(self._run_playback(media))
         self._attach_task_exception_logger(self.playback_task, "playback")
 
@@ -1157,6 +1193,10 @@ class SendspinPlaybackSession:
         push_stream: PushStream | None = None
         source_stream: AudioSourceStream | None = None
         setup_done = False
+        # a cancelled session may outlive its task for a moment, so it keeps to its own tap and
+        # leaves the shared state alone once a newer session has taken over
+        session_token = self._session_token = object()
+        tap: CodedTap | None = None
         try:
             # A line-in has no queue item, so it is opened first to learn its format.
             if media.media_type == MediaType.AUDIO_SOURCE:
@@ -1186,6 +1226,16 @@ class SendspinPlaybackSession:
             )
             # the group this playback streams to, which stays behind when its leader leaves it
             group = self.player.api.group
+            self._restart_if_at_end(media)
+            # coded members change role before the group's first commit; the tap is None for
+            # an item (or group) that has no coded member
+            tap = self._coded_tap = await build_coded_tap(
+                self.player.logger,
+                group.clients,
+                self._item_streamdetails,
+                int(self._item_streamdetails.seek_position) if self._item_streamdetails else 0,
+            )
+            self._played_coded = tap is not None
             push_stream = self._create_push_stream()
             push_stream.set_live_source(self._is_live_source(media))
             async with self._state_lock:
@@ -1197,7 +1247,20 @@ class SendspinPlaybackSession:
                 self._member_format_offset_us = 0
                 self._timeline_start_us = None
                 self._mapping_dirty = True
+            if tap is not None:
+                self.player.logger.info("Coded variants: %s", tap.variants)
+                # a coded start takes a moment (clock convergence, priming): show it at once,
+                # or the user presses play again
+                self._show_starting()
+                await tap.prepare()
             setup_done = True
+        except asyncio.CancelledError as err:
+            # stop or new media during the start: tear the tap down now, bounded, so that
+            # whoever cancelled this task (and holds the player's playback lock) never waits
+            await self._close_coded_tap(tap)
+            if tap is not None and not str(err.args[0] if err.args else "").startswith("new media"):
+                self._show_idle()
+            raise
         except Exception:
             # A track change stops the previous stream without stream/end, so a failed
             # setup has to end this one. Cancellation propagates untouched, since there
@@ -1205,6 +1268,7 @@ class SendspinPlaybackSession:
             if push_stream is not None:
                 with suppress(Exception):
                     push_stream.stop()
+            await self._close_coded_tap(tap)
             await self._reset_session_state()
             raise
         finally:
@@ -1389,7 +1453,9 @@ class SendspinPlaybackSession:
                     else self.player.mass.streams.get_stream(
                         item_media,
                         self._pcm_format,
-                        self.player.protocol_id,
+                        # the coded bursts are stamped from the item's start, so the PCM beside
+                        # them is that item alone: without a player nothing is mixed into it
+                        self.player.protocol_id if tap is None else None,
                     )
                 )
                 async for chunk in audio_source:
@@ -1749,7 +1815,11 @@ class SendspinPlaybackSession:
                     )
                 commit_called_us = push_stream.now_us()
                 try:
-                    commit_start_us = await push_stream.commit_audio()
+                    commit_start_us = await push_stream.commit_audio(
+                        play_start_us=self._coded_play_start_us(push_stream, tap)
+                        if commit_count == 0
+                        else None
+                    )
                 except StreamStoppedError:
                     # Stream stopped since it was replaced by another stream
                     self.player.logger.debug("Stopping commit loop due to stopped push stream")
@@ -1782,6 +1852,8 @@ class SendspinPlaybackSession:
                         )
                     self._produced_audio_us += pending.duration_us
                     self._prune_history_locked(commit_now_us)
+                if tap is not None:
+                    await tap.on_commit(int(commit_start_us), pending.duration_us, commit_now_us)
                 commit_count += 1
                 timeline_start_us = committed_history_chunk.timeline_start_us
                 lead_us = int(commit_start_us) - commit_called_us
@@ -1897,24 +1969,31 @@ class SendspinPlaybackSession:
             for task_id in (anchor_move_task_id, first_heard_task_id, item_start_task_id):
                 self.player.mass.cancel_timer(task_id)
                 self.player.mass.cancel_task(task_id)
-            self._wake_commit_loop = None
-            await self._stop_dsp_refeed()
-            with suppress(Exception):
-                # Same condition as the group.stop() at a natural end below. That stop resets
-                # the reported position to 0 (spec: stop rewinds), so the snapshot only
-                # carries the position if the stop below raises.
-                self._stop_push_stream(
-                    snapshot_progress=producer_stopped_cleanly and not self._cancel_requested,
-                )
-            await self._clear_join_catchup()
-            await self._clear_member_pipelines()
-            await self._reset_session_state()
-            self.player.on_upcoming_item_changed()
-            if producer_stopped_cleanly and not self._cancel_requested:
+            await self._close_coded_tap(
+                tap, natural=producer_stopped_cleanly and not self._cancel_requested
+            )
+            # a session that took over while this one was still ending owns the push stream,
+            # the pipelines and the timeline by now: none of it is ours to clean up
+            superseded = self._session_token is not session_token
+            if not superseded:
+                self._wake_commit_loop = None
+                await self._stop_dsp_refeed()
+                with suppress(Exception):
+                    # Same condition as the group.stop() at a natural end below. That stop resets
+                    # the reported position to 0 (spec: stop rewinds), so the snapshot only
+                    # carries the position if the stop below raises.
+                    self._stop_push_stream(
+                        snapshot_progress=producer_stopped_cleanly and not self._cancel_requested,
+                    )
+                await self._clear_join_catchup()
+                await self._clear_member_pipelines()
+                await self._reset_session_state()
+                self.player.on_upcoming_item_changed()
+            if producer_stopped_cleanly and not self._cancel_requested and not superseded:
                 with suppress(Exception):
                     # the clip of an announcement ends where the held track stands still
                     await group.stop(keep_progress=self.player.announcement_held())
-            elif not group.has_active_stream and (
+            elif not superseded and not group.has_active_stream and (
                 not self._cancel_requested or group is not self.player.api.group
             ):
                 # Nothing takes over from a playback that failed, or whose leader left the
@@ -2833,6 +2912,84 @@ class SendspinPlaybackSession:
 
     # -- Push stream -----------------------------------------------------------
 
+    def _coded_play_start_us(self, push_stream: PushStream, tap: CodedTap | None) -> int | None:
+        """
+        Return the explicit play start for the first commit of a session with coded members.
+
+        The coded members' lead (their required lead time plus a margin) decides when it is larger
+        than the one the push stream would use; later commits continue that timeline.
+
+        :param push_stream: The stream of the running playback.
+        :param tap: The coded tap of the running playback, if any.
+        """
+        if tap is None:
+            return None
+        floor_us = push_stream._min_send_ahead_us()
+        now_us = push_stream.now_us()
+        start_us = tap.first_play_start_us(now_us, floor_us)
+        self.player.logger.info(
+            "Coded first commit: push stream floor %d ms, play start %d ms from now",
+            floor_us // 1000,
+            (start_us - now_us) // 1000,
+        )
+        return start_us
+
+    async def _close_coded_tap(self, tap: CodedTap | None, *, natural: bool = False) -> None:
+        """
+        End the coded streams of a session, if it had any (never waits long).
+
+        :param tap: The tap of the session that ends.
+        :param natural: The item played to its end: the sinks play out what they hold. Any
+            other end (stop, pause, new media, seek) has them flush at once.
+        """
+        if self._coded_tap is tap:
+            self._coded_tap = None
+        if tap is None:
+            return
+        with suppress(Exception, TimeoutError):
+            async with asyncio.timeout(_CODED_CLOSE_TIMEOUT_S):
+                await tap.close(flush=not natural)
+        if natural and tap.sent_nothing:
+            self.player.logger.error(
+                "No coded burst was sent for %s (the item started at its end, or the demux "
+                "produced nothing): the members played nothing",
+                self.player.display_name,
+            )
+            self.player._attr_playback_state = PlaybackState.IDLE
+            self.player.update_state()
+
+    def _restart_if_at_end(self, media: PlayerMedia) -> None:
+        """Start a coded item over from 0 when the queue hands over its end as the position."""
+        details = self._item_streamdetails
+        if details is None or not is_coded_passthrough_candidate(details):
+            return
+        seek = float(details.seek_position or 0)
+        start = resume_position_s(seek, float(details.duration or 0))
+        if start == seek:
+            return
+        self.player.logger.info(
+            "Coded item resumed at %.1f s of %s s: starting it over from 0", seek, details.duration
+        )
+        details.seek_position = int(start)
+        queue = self.player.mass.player_queues.get(media.source_id) if media.source_id else None
+        if queue is not None:
+            queue.elapsed_time = start
+            queue.elapsed_time_last_updated = time.time()
+
+    def _show_starting(self) -> None:
+        """Report the player as playing while a coded start is under way."""
+        self.player._attr_playback_state = PlaybackState.PLAYING
+        self.player.update_state()
+
+    def _show_idle(self) -> None:
+        """Undo :meth:`_show_starting` when the start was stopped before any audio."""
+        if (
+            self.player._attr_playback_state == PlaybackState.PLAYING
+            and self._timeline_start_us is None
+        ):
+            self.player._attr_playback_state = PlaybackState.IDLE
+            self.player.update_state()
+
     def _create_push_stream(self) -> PushStream:
         """Create PushStream with channel resolver for per-member routing."""
         return self.player.api.group.start_stream(channel_resolver=self._resolve_channel_for_player)
@@ -2976,6 +3133,8 @@ class SendspinPlaybackSession:
             not media.source_id
             or not media.queue_item_id
             or PlaybackMethod.PLAYER_QUEUE not in self.player.playback_methods
+            # a coded session plays its one item, after which the queue starts the next one
+            or self._played_coded
         ):
             return False
         queue_data = self.player.mass.player_queues.queue_data_or_none(media.source_id)
@@ -3130,12 +3289,12 @@ def _players_lead_us(clients: Iterable[SendspinClient], *, with_replace_lead: bo
 
 
 def _players_output_delays_us(clients: Iterable[SendspinClient]) -> list[int]:
-    """Return the output delays of the players of a group that take audio."""
+    """Return the output delays of the players of a group that take audio, decoded or coded."""
     return [
         role.get_output_delay_us()
         for client in clients
         for role in client.active_roles
-        if role.get_audio_requirements() is not None
+        if role.get_audio_requirements() is not None or role is coded_role(client)
     ]
 
 
