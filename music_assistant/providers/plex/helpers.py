@@ -6,10 +6,13 @@ import asyncio
 import dataclasses
 import json
 import logging
+import platform
 import re
+import uuid
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
+import plexapi
 import requests
 from music_assistant_models.enums import ImageType, MediaType, ProviderFeature
 from music_assistant_models.media_items import MediaItemImage, UniqueList
@@ -20,6 +23,7 @@ from plexapi.library import MusicSection as PlexMusicSection
 from plexapi.myplex import MyPlexAccount
 from plexapi.server import PlexServer
 
+from music_assistant.constants import APPLICATION_NAME
 from music_assistant.providers.plex.constants import AUTH_TOKEN_UNAUTH
 
 if TYPE_CHECKING:
@@ -44,6 +48,8 @@ SUPPORTED_FEATURES: set[ProviderFeature] = {
     ProviderFeature.LIBRARY_ALBUMS,
     ProviderFeature.LIBRARY_TRACKS,
     ProviderFeature.LIBRARY_PLAYLISTS,
+    ProviderFeature.PLAYLIST_TRACKS_EDIT,
+    ProviderFeature.PLAYLIST_TRACKS_MOVE,
     ProviderFeature.FAVORITE_ALBUMS_EDIT,
     ProviderFeature.FAVORITE_TRACKS_EDIT,
     ProviderFeature.BROWSE,
@@ -119,13 +125,67 @@ def _library_tracks_progress(section: PlexLibrarySection) -> bool:
             "Library '%s' not flagged as resumable (enableTrackOffsets absent or disabled)",
             section_title,
         )
-    except Exception as err:
+    except (PlexApiException, requests.exceptions.RequestException) as err:
         LOGGER.warning(
             "Failed to read library settings for '%s': %s",
             getattr(section, "title", "<unknown>"),
             err,
         )
     return False
+
+
+def configure_plex_identity(client_id: str) -> None:
+    """
+    Configure plexapi to identify as Music Assistant with the given client identifier.
+
+    :param client_id: Stable client identifier to advertise (Music Assistant's server id).
+    """
+    # plexapi defaults the client identifier to the MAC address, which is unstable in
+    # containers. Plex binds OAuth tokens to it, so it must stay stable across restarts.
+    plexapi.X_PLEX_PRODUCT = APPLICATION_NAME
+    plexapi.X_PLEX_DEVICE_NAME = APPLICATION_NAME
+    plexapi.X_PLEX_IDENTIFIER = client_id
+    plexapi.BASE_HEADERS["X-Plex-Product"] = APPLICATION_NAME
+    plexapi.BASE_HEADERS["X-Plex-Device-Name"] = APPLICATION_NAME
+    plexapi.BASE_HEADERS["X-Plex-Client-Identifier"] = client_id
+
+
+def compute_client_id(plex_provider_id: str, ma_player_id: str) -> str:
+    """
+    Return the stable Plex client identifier of a Music Assistant player.
+
+    The Plex provider reports a player's playback under this identifier, and Plex Connect
+    uses it as GDM Resource-Identifier, companion server machineIdentifier and plex.tv
+    X-Plex-Client-Identifier, so Plex sees the player as one and the same device.
+
+    :param plex_provider_id: Instance id of the Plex music provider.
+    :param ma_player_id: The Music Assistant player id.
+    """
+    return str(
+        uuid.uuid5(
+            uuid.NAMESPACE_DNS,
+            f"music-assistant-plex-{plex_provider_id}-{ma_player_id}",
+        )
+    )
+
+
+def player_client_headers(client_id: str, device_name: str) -> dict[str, str]:
+    """
+    Return the headers that present a Music Assistant player to the Plex server.
+
+    :param client_id: The player's client identifier, see compute_client_id.
+    :param device_name: The name Plex shows for the player.
+    """
+    return {
+        # header values are sent as Latin-1, so the UTF-8 bytes of the name are passed
+        # as Latin-1 text to reach Plex as UTF-8 in any script
+        "X-Plex-Device-Name": device_name.encode().decode("latin-1"),
+        "X-Plex-Session-Identifier": client_id,
+        "X-Plex-Client-Identifier": client_id,
+        "X-Plex-Product": APPLICATION_NAME,
+        "X-Plex-Platform": APPLICATION_NAME,
+        "X-Plex-Platform-Version": platform.release(),
+    }
 
 
 def extract_library_name(conf_value: str) -> str:
@@ -191,11 +251,13 @@ def resolve_server_auth_token(
         resources = account.resources()
     except PlexApiException as err:
         raise PlexServerAccessError("plex.tv did not list the servers of this account") from err
+    # another app using the server's own token can make plex.tv list it as provides="sync"
     resource = next(
         (
             r
             for r in resources
-            if r.clientIdentifier == machine_id and "server" in (r.provides or "")
+            if r.clientIdentifier == machine_id
+            and ("server" in (r.provides or "") or (r.owned and r.product == "Plex Media Server"))
         ),
         None,
     )
@@ -234,6 +296,8 @@ async def get_section_info(
     :param local_server_port: Port of the Plex server.
     :param local_server_verify_cert: Whether to verify SSL certificate.
     :param instance_id: Provider instance ID to use for cache isolation.
+    :raises PlexServerAccessError: The signed-in account has no verified access to the server.
+    :raises requests.ConnectionError: The server could not be reached.
     """
     cache_key = "plex_section_info"
     cache_provider = instance_id or local_server_ip
@@ -256,7 +320,7 @@ async def get_section_info(
                 local_server_port,
                 err,
             )
-            return []
+            raise
 
     def _get_section_info() -> list[PlexSectionInfo]:
         plex_server: PlexServer
@@ -273,7 +337,7 @@ async def get_section_info(
                 local_server_port,
                 err,
             )
-            return []
+            raise
         results: list[PlexSectionInfo] = []
         for media_section in cast("list[PlexLibrarySection]", plex_server.library.sections()):
             if media_section.type != PlexMusicSection.TYPE:
@@ -352,19 +416,26 @@ def get_thumbnail_images(
     return None
 
 
-def get_favorite_from_rating(plex_media: PlexObject, threshold: float) -> bool | None:
+def get_favorite_from_rating(
+    plex_media: PlexObject, threshold: float, unlike_rating: float
+) -> bool | None:
     """
-    Derive favorite status from the user rating of a Plex object.
+    Derive the favorite state from the user rating of a Plex object.
 
-    Returns None if the object has no user rating.
+    Returns None if the object has no user rating, or one that is neither a like nor a dislike.
 
     :param plex_media: The Plex object to read the user rating from.
-    :param threshold: Minimum rating (0.0-10.0) to consider the item a favorite.
+    :param threshold: Minimum rating (0.0-10.0) to consider the item a like.
+    :param unlike_rating: Maximum rating (0.0-10.0) to consider the item a dislike.
     """
     rating = getattr(plex_media, "userRating", None)
     if rating is None:
         return None
-    return float(rating) >= threshold
+    if float(rating) >= threshold:
+        return True
+    if float(rating) <= unlike_rating:
+        return False
+    return None
 
 
 def get_explicit(plex_media: PlexObject) -> bool | None:
@@ -414,6 +485,22 @@ def parse_plex_lyrics_payload(content: str) -> tuple[str, bool] | None:
     if _LRC_TIMESTAMP_RE.search(content):
         return content.strip(), True
     return content.strip(), False
+
+
+def is_library_scan_finished(notification: dict[str, Any]) -> bool:
+    """
+    Return whether a Plex server notification reports that a library scan finished.
+
+    :param notification: A decoded message from the Plex notification websocket.
+    """
+    container = notification.get("NotificationContainer", {})
+    if container.get("type") != "activity":
+        return False
+    return any(
+        entry.get("event") == "ended"
+        and entry.get("Activity", {}).get("type") == "library.update.section"
+        for entry in container.get("ActivityNotification", [])
+    )
 
 
 def _is_plex_lyrics_json(content: str) -> bool:

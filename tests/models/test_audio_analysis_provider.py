@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from music_assistant_models.enums import MediaType
 
 from music_assistant.models.audio_analysis import AudioAnalysisData, AudioAnalysisError
 from music_assistant.models.audio_analysis_provider import (
@@ -51,6 +52,61 @@ def _make_provider() -> _StubProvider:
     config = MagicMock()
     config.get_value = MagicMock(return_value="GLOBAL")
     return _StubProvider(mass, manifest, config, supported_features=set())
+
+
+@pytest.mark.asyncio
+async def test_abort_records_a_blocking_failure_and_drops_the_session() -> None:
+    """abort() records the failure with no retry time so the track stays skipped."""
+    provider = _make_provider()
+    session = MagicMock()
+    provider._sessions["sess"] = session
+    provider._record_failure = AsyncMock()  # type: ignore[method-assign]
+
+    await provider.abort("sess", "audio processing failed (boom)")
+
+    assert "sess" not in provider._sessions
+    provider._record_failure.assert_awaited_once_with(
+        session, "audio processing failed (boom)", None
+    )
+
+
+@pytest.mark.asyncio
+async def test_abort_forwards_the_retry_time() -> None:
+    """A retry time given to abort() reaches the failure record unchanged."""
+    provider = _make_provider()
+    session = MagicMock()
+    provider._sessions["sess"] = session
+    provider._record_failure = AsyncMock()  # type: ignore[method-assign]
+    retry_at = datetime(2026, 9, 2, tzinfo=UTC)
+
+    await provider.abort("sess", "models are not loaded", retry_at)
+
+    provider._record_failure.assert_awaited_once_with(session, "models are not loaded", retry_at)
+
+
+@pytest.mark.asyncio
+async def test_abort_runs_cancel_for_subclass_cleanup() -> None:
+    """abort() delegates teardown to cancel() so subclass resource cleanup runs."""
+    provider = _make_provider()
+    provider._sessions["sess"] = MagicMock()
+    provider._record_failure = AsyncMock()  # type: ignore[method-assign]
+    provider.cancel = AsyncMock()  # type: ignore[method-assign]
+
+    await provider.abort("sess", "audio processing failed (boom)")
+
+    provider.cancel.assert_awaited_once_with("sess")
+    provider._record_failure.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_abort_on_unknown_session_records_nothing() -> None:
+    """Aborting a session that already ended must not record a failure."""
+    provider = _make_provider()
+    provider._record_failure = AsyncMock()  # type: ignore[method-assign]
+
+    await provider.abort("missing", "audio processing failed (boom)")
+
+    provider._record_failure.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -173,6 +229,32 @@ async def test_start_analysis_no_duration_cap_by_default() -> None:
     streamdetails.duration = 99999
 
     assert await provider.start_analysis("s", streamdetails, MagicMock()) is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("media_type", "accepted"),
+    [
+        pytest.param(MediaType.RADIO, True, id="station"),
+        pytest.param(MediaType.TRACK, False, id="track"),
+    ],
+)
+async def test_start_analysis_analyses_a_station_again_despite_a_stored_analysis(
+    media_type: MediaType, accepted: bool
+) -> None:
+    """A station is analysed on every play; another item with an up-to-date analysis is not."""
+    provider = _make_provider()
+    cast(
+        "AsyncMock", provider.mass.streams.audio_analysis.get_audio_analysis_version
+    ).return_value = provider.analysis_version
+    start = AsyncMock(return_value=True)
+    provider._start_analysis = start  # type: ignore[method-assign]
+    streamdetails = MagicMock()
+    streamdetails.media_type = media_type
+    streamdetails.duration = None
+
+    assert await provider.start_analysis("s", streamdetails, MagicMock()) is accepted
+    assert start.await_count == int(accepted)
 
 
 @pytest.mark.asyncio

@@ -14,7 +14,8 @@ from music_assistant_models.errors import MediaNotFoundError
 from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.streamdetails import StreamDetails
 
-from music_assistant.helpers.throttle_retry import BYPASS_THROTTLER
+from music_assistant.helpers.mp3 import parse_id3v2_tag_size
+from music_assistant.helpers.throttle_retry import RequestPriority, request_priority
 
 from .constants import (
     CONF_CODECS,
@@ -44,6 +45,10 @@ _STREAM_TIMEOUT = aiohttp.ClientTimeout(total=None, sock_read=30)
 _RANGE_WINDOW = 4 * 1024 * 1024  # 4 MB per Range request
 # AES-CTR block size in bytes (used for block-aligned Range requests in encrypted transport)
 _AES_BLOCK_SIZE = 16
+# Minimum bytes to leave before EOF when clamping a seek offset so ffmpeg
+# receives enough MP3 frames to decode cleanly instead of a tiny tail fragment.
+_MIN_SEEK_TAIL_BYTES = _CHUNK_SIZE  # 16 KB
+_ID3V2_HEADER_SIZE = 10
 # Flat short delays for TCP drops (network glitches within a 4 MB window)
 _TCP_DROP_DELAYS = (0.5, 1.0, 2.0)
 # Exponential delays for true network stalls (read timeout)
@@ -130,9 +135,10 @@ class YandexMusicStreamingManager:
             sample_rate = file_info.get("sample_rate") or 0
             bit_depth = file_info.get("bit_depth") or 0
 
-            if (not sample_rate or not bit_depth) and not needs_decryption:
-                # Probe raw stream headers for real sample_rate/bit_depth
-                probed_sr, probed_bd = await self._probe_stream_params(url, codec)
+            if not sample_rate or not bit_depth:
+                probed_sr, probed_bd = await self._probe_stream_params(
+                    url, codec, decryption_key=file_info.get("key") if needs_decryption else None
+                )
                 sample_rate = sample_rate or probed_sr
                 bit_depth = bit_depth or probed_bd
 
@@ -238,10 +244,14 @@ class YandexMusicStreamingManager:
         """
         data = streamdetails.data
         is_encrypted, key_bytes = self._validate_encryption_key(data)
-        initial_byte_offset = self._calculate_seek_offset(data, seek_position, is_encrypted)
+        initial_byte_offset, duration, audio_start = await self._resolve_initial_seek_offset(
+            streamdetails, seek_position, is_encrypted
+        )
 
         max_retries = 6
         bytes_yielded = initial_byte_offset
+        has_yielded_bytes = False
+        seek_416_retries = 0
         attempt = 0
         retry_delay: float = 0.0
 
@@ -275,44 +285,46 @@ class YandexMusicStreamingManager:
                         attempt += 1
                         retry_delay = 0.0
                         continue
-                    try:
-                        response.raise_for_status()
-                    except Exception as err:
-                        # Do not embed err.__str__ — aiohttp's ClientResponseError
-                        # includes the signed CDN URL, which carries an expiring
-                        # signature that should not reach logs or the frontend.
-                        raise MediaNotFoundError(
-                            f"Failed to fetch stream: HTTP {response.status}"
-                        ) from err
+                    if response.status == 416:
+                        if has_yielded_bytes:
+                            self.logger.debug(
+                                "Stream EOF reached via HTTP 416 at %d bytes", bytes_yielded
+                            )
+                            return
+                        if bytes_yielded > 0 and seek_416_retries < 2:
+                            seek_416_retries += 1
+                            bytes_yielded = self._resolve_416_seek_offset(
+                                streamdetails,
+                                response.headers,
+                                seek_position,
+                                is_encrypted,
+                                bytes_yielded,
+                                seek_416_retries,
+                                duration,
+                                audio_start,
+                            )
+                            attempt = 0
+                            retry_delay = 0.0
+                            continue
+                    self._raise_for_stream_status(response)
 
                     bytes_before = bytes_yielded
-                    if is_encrypted:
-                        if key_bytes is None:
-                            raise MediaNotFoundError("Missing decryption key")
-                        block_skip = bytes_before - block_start
-                        async for chunk in self._decrypt_response_stream(
-                            response,
-                            key_bytes,
-                            _AES_BLOCK_SIZE,
-                            bytes_yielded,
-                        ):
-                            bytes_yielded += len(chunk)
-                            yield chunk
-                    else:
-                        range_ignored = response.status == 200 and block_start > 0
-                        block_skip = bytes_before if range_ignored else 0
-                        async for chunk in self._iter_raw_response(
-                            response,
-                            bytes_before,
-                            block_start,
-                        ):
-                            bytes_yielded += len(chunk)
-                            yield chunk
+                    block_skip = self._compute_window_block_skip(
+                        response.status, is_encrypted, bytes_before, block_start
+                    )
+                    async for chunk in self._iter_window_chunks(
+                        response, is_encrypted, key_bytes, bytes_before, block_start
+                    ):
+                        bytes_yielded += len(chunk)
+                        has_yielded_bytes = True
+                        yield chunk
 
                     received = (bytes_yielded - bytes_before) + block_skip
-                    if response.status == 200 or received < _RANGE_WINDOW:
-                        return
-                    if self._is_content_range_eof(response.headers, window_end):
+                    if (
+                        response.status == 200
+                        or received < _RANGE_WINDOW
+                        or self._is_content_range_eof(response.headers, window_end)
+                    ):
                         return
                     attempt = 0
                     retry_delay = 0.0
@@ -345,7 +357,7 @@ class YandexMusicStreamingManager:
         return item_id
 
     def _select_best_quality(
-        self, download_infos: list[Any], preferred_quality: str | None
+        self, download_infos: list[DownloadInfo], preferred_quality: str | None
     ) -> DownloadInfo | None:
         """
         Select the best quality download info based on user preference.
@@ -362,7 +374,7 @@ class YandexMusicStreamingManager:
         preferred_normalized = (preferred_quality or "").strip().lower()
 
         # Sort by bitrate descending
-        sorted_infos = sorted(
+        sorted_infos: list[DownloadInfo] = sorted(
             download_infos,
             key=lambda x: x.bitrate_in_kbps or 0,
             reverse=True,
@@ -383,7 +395,7 @@ class YandexMusicStreamingManager:
 
         # Efficient: Prefer lowest bitrate AAC/MP3
         if preferred_normalized == QUALITY_EFFICIENT:
-            sorted_infos_asc = sorted(
+            sorted_infos_asc: list[DownloadInfo] = sorted(
                 download_infos,
                 # ``or float('inf')`` (rather than the previous ``or 999``) makes
                 # the sentinel unambiguous: 999 kbps is conceivably a real
@@ -580,7 +592,9 @@ class YandexMusicStreamingManager:
 
         return 0, 0
 
-    async def _probe_stream_params(self, url: str, codec: str) -> tuple[int, int]:
+    async def _probe_stream_params(
+        self, url: str, codec: str, *, decryption_key: str | None = None
+    ) -> tuple[int, int]:
         """
         Probe audio params by reading the first bytes of the stream.
 
@@ -589,6 +603,7 @@ class YandexMusicStreamingManager:
 
         :param url: Stream URL.
         :param codec: Codec string from API (e.g. "flac-mp4", "flac").
+        :param decryption_key: Hex AES key for encrypted stream headers.
         :return: (sample_rate, bit_depth) or (0, 0) if probing fails.
         """
         codec_lower = (codec or "").lower()
@@ -612,13 +627,18 @@ class YandexMusicStreamingManager:
                 if resp.status not in (200, 206):
                     return 0, 0
                 header_bytes = await resp.content.read(probe_size)
+                if decryption_key:
+                    decryptor = Cipher(
+                        algorithms.AES(bytes.fromhex(decryption_key)), modes.CTR(bytes(16))
+                    ).decryptor()
+                    header_bytes = decryptor.update(header_bytes) + decryptor.finalize()
                 self.logger.debug("Probe read %d bytes for codec=%s", len(header_bytes), codec)
                 result = parser(header_bytes)
                 self.logger.debug("Probe result: sample_rate=%d, bit_depth=%d", *result)
                 return result
         except asyncio.CancelledError:
             raise
-        except Exception:
+        except aiohttp.ClientError, TimeoutError, ValueError:
             self.logger.debug("Stream probe failed for codec=%s", codec)
             return 0, 0
 
@@ -648,16 +668,13 @@ class YandexMusicStreamingManager:
             attempt + 1,
             max_retries,
         )
-        token = BYPASS_THROTTLER.set(True)
-        try:
+        with request_priority(RequestPriority.HIGH):
             file_info = await self.client.get_track_file_info(
                 track_id,
                 quality=data["fi_quality"],
                 codecs=data["fi_codecs"],
                 transport=data.get("transport", TRANSPORT_RAW),
             )
-        finally:
-            BYPASS_THROTTLER.reset(token)
         if file_info and file_info.get("url"):
             data["url"] = file_info["url"]
             if "decryption_key" in data and file_info.get("key"):
@@ -749,6 +766,25 @@ class YandexMusicStreamingManager:
         raise MediaNotFoundError(f"Stream {label} after retries were exhausted") from err
 
     @staticmethod
+    def _parse_content_range_total(headers: Any) -> int | None:
+        """
+        Parse the total resource byte length from a ``Content-Range`` header.
+
+        Handles both ``206`` (``bytes 0-9/45000000``) and ``416``
+        (``bytes */45000000``) responses. Returns ``None`` if absent or malformed.
+        """
+        content_range = headers.get("Content-Range", "")
+        if not content_range.startswith("bytes "):
+            return None
+        try:
+            _, range_spec = content_range.split(" ", 1)
+            _, total_str = range_spec.split("/", 1)
+        except ValueError:
+            return None
+        total_str = total_str.strip()
+        return int(total_str) if total_str.isdigit() else None
+
+    @staticmethod
     def _is_content_range_eof(headers: Any, window_end: int) -> bool:
         """
         Return True when Content-Range indicates *window_end* reached the last file byte.
@@ -757,16 +793,65 @@ class YandexMusicStreamingManager:
         ``window_end >= total - 1``.  Returns False on any malformed header so
         the caller falls back to the next window safely.
         """
-        content_range = headers.get("Content-Range", "")
-        if not content_range.startswith("bytes "):
-            return False
-        try:
-            _, range_spec = content_range.split(" ", 1)
-            _, total_str = range_spec.split("/", 1)
-            total_str = total_str.strip()
-            return total_str.isdigit() and window_end >= int(total_str) - 1
-        except ValueError:
-            return False
+        total = YandexMusicStreamingManager._parse_content_range_total(headers)
+        return total is not None and window_end >= total - 1
+
+    async def _probe_seek_file_info(self, streamdetails: StreamDetails) -> tuple[int | None, int]:
+        """
+        Probe file size and ID3v2 audio start offset for proportional seeking.
+
+        Makes a minimal 10-byte Range request to obtain the actual file size from
+        ``Content-Range`` (or ``Content-Length``) and any leading ID3v2 tag size.
+
+        :param streamdetails: Stream details containing CDN URL and metadata.
+        :return: ``(file_size, audio_start)`` or ``(None, 0)`` if probing fails.
+        """
+        data = streamdetails.data
+        cached_size = data.get("file_size")
+        if isinstance(cached_size, int) and cached_size > 0:
+            cached_start = data.get("audio_start")
+            audio_start = cached_start if isinstance(cached_start, int) and cached_start >= 0 else 0
+            return cached_size, audio_start
+        if streamdetails.size and streamdetails.size > 0:
+            return streamdetails.size, 0
+
+        for attempt in range(2):
+            try:
+                async with self.mass.http_session.get(
+                    data["url"],
+                    headers={"Range": f"bytes=0-{_ID3V2_HEADER_SIZE - 1}"},
+                    timeout=aiohttp.ClientTimeout(total=10),
+                ) as resp:
+                    if resp.status in (401, 403, 410):
+                        if await self._refresh_stream_url(
+                            streamdetails, resp.status, 0, attempt, 1
+                        ):
+                            continue
+                        return None, 0
+                    if resp.status == 206:
+                        total = self._parse_content_range_total(resp.headers)
+                        header = await resp.content.read(_ID3V2_HEADER_SIZE)
+                    elif resp.status == 200:
+                        content_length = resp.headers.get("Content-Length", "").strip()
+                        total = int(content_length) if content_length.isdigit() else None
+                        header = await resp.content.read(_ID3V2_HEADER_SIZE)
+                    else:
+                        return None, 0
+
+                    if not total or total <= 0:
+                        return None, 0
+                    id3_size = parse_id3v2_tag_size(header)
+                    audio_start = id3_size if 0 < id3_size < total else 0
+                    data["file_size"] = total
+                    data["audio_start"] = audio_start
+                    streamdetails.size = total
+                    return total, audio_start
+            except asyncio.CancelledError:
+                raise
+            except (aiohttp.ClientError, TimeoutError, ValueError) as err:
+                self.logger.debug("Seek file-size probe failed: %s", err)
+                return None, 0
+        return None, 0
 
     async def _iter_raw_response(
         self,
@@ -848,23 +933,158 @@ class YandexMusicStreamingManager:
             raise MediaNotFoundError(f"Unsupported AES key length: {len(key_bytes)} bytes")
         return True, key_bytes
 
+    @staticmethod
+    def _raise_for_stream_status(response: Any) -> None:
+        """Raise MediaNotFoundError without leaking the signed CDN URL on HTTP error."""
+        try:
+            response.raise_for_status()
+        except Exception as err:
+            # Do not embed err.__str__ — aiohttp's ClientResponseError includes the
+            # signed CDN URL, which carries an expiring signature.
+            raise MediaNotFoundError(f"Failed to fetch stream: HTTP {response.status}") from err
+
+    @staticmethod
+    def _compute_window_block_skip(
+        response_status: int, is_encrypted: bool, bytes_before: int, block_start: int
+    ) -> int:
+        """Compute prefix bytes skipped in the current window response."""
+        if is_encrypted:
+            return bytes_before - block_start
+        return bytes_before if response_status == 200 and block_start > 0 else 0
+
+    def _iter_window_chunks(
+        self,
+        response: Any,
+        is_encrypted: bool,
+        key_bytes: bytes | None,
+        bytes_before: int,
+        block_start: int,
+    ) -> AsyncGenerator[bytes]:
+        """Return the chunk generator for one decrypted or raw HTTP window."""
+        if is_encrypted:
+            if key_bytes is None:
+                raise MediaNotFoundError("Missing decryption key")
+            return self._decrypt_response_stream(response, key_bytes, _AES_BLOCK_SIZE, bytes_before)
+        return self._iter_raw_response(response, bytes_before, block_start)
+
+    async def _resolve_initial_seek_offset(
+        self,
+        streamdetails: StreamDetails,
+        seek_position: int,
+        is_encrypted: bool,
+    ) -> tuple[int, int, int]:
+        """
+        Resolve initial seek byte offset, item duration, and audio start offset.
+
+        :param streamdetails: Stream details for the track or chapter.
+        :param seek_position: Requested seek position in seconds.
+        :param is_encrypted: Whether the stream uses AES encryption.
+        :return: ``(initial_byte_offset, duration, audio_start)`` tuple.
+        """
+        duration = int(streamdetails.duration or 0)
+        if seek_position > 0 and not is_encrypted and duration > 0:
+            file_size, audio_start = await self._probe_seek_file_info(streamdetails)
+        else:
+            file_size, audio_start = streamdetails.size, 0
+        initial_offset = self._calculate_seek_offset(
+            streamdetails.data,
+            seek_position,
+            is_encrypted,
+            duration=duration,
+            file_size=file_size,
+            audio_start=audio_start,
+        )
+        return initial_offset, duration, audio_start
+
+    def _resolve_416_seek_offset(
+        self,
+        streamdetails: StreamDetails,
+        headers: Any,
+        seek_position: int,
+        is_encrypted: bool,
+        bytes_yielded: int,
+        seek_416_retries: int,
+        duration: int,
+        audio_start: int,
+    ) -> int:
+        """
+        Choose a safe retry byte offset after HTTP 416 on an initial seek.
+
+        :return: Recalculated proportional byte offset, or ``0`` to restart cleanly.
+        """
+        next_offset = 0
+        if seek_416_retries == 1 and duration > 0:
+            total_bytes = self._parse_content_range_total(headers)
+            if total_bytes and total_bytes > 0:
+                streamdetails.data["file_size"] = total_bytes
+                streamdetails.size = total_bytes
+                recalculated = self._calculate_seek_offset(
+                    streamdetails.data,
+                    seek_position,
+                    is_encrypted,
+                    duration=duration,
+                    file_size=total_bytes,
+                    audio_start=audio_start,
+                )
+                if recalculated < bytes_yielded:
+                    next_offset = recalculated
+        self.logger.warning(
+            "Seek offset %d rejected (HTTP 416) — retrying at %d bytes",
+            bytes_yielded,
+            next_offset,
+        )
+        return next_offset
+
     def _calculate_seek_offset(
-        self, data: dict[str, Any], seek_position: int, is_encrypted: bool
+        self,
+        data: dict[str, Any],
+        seek_position: int,
+        is_encrypted: bool,
+        *,
+        duration: int = 0,
+        file_size: int | None = None,
+        audio_start: int = 0,
     ) -> int:
         """
         Calculate initial byte offset for raw transport seeking.
 
-        :param data: Stream data dict (must contain 'bit_rate' in kbps).
+        Prefers proportional mapping from the actual file size and duration so
+        VBR/speech files do not overshoot or trigger HTTP 416; falls back to the
+        nominal ``bit_rate`` estimate when file size or duration is unknown.
+
+        :param data: Stream data dict (may contain ``bit_rate`` in kbps).
         :param seek_position: Seek offset in seconds.
         :param is_encrypted: Whether the stream uses AES encryption.
+        :param duration: Total item duration in seconds (0 if unknown).
+        :param file_size: Actual file size in bytes (None if unknown).
+        :param audio_start: Byte offset where audio frames begin (after ID3v2).
         :return: Byte offset to start streaming from (0 if not applicable).
         """
         if seek_position <= 0 or is_encrypted:
             return 0
+        if file_size is not None and file_size > 0 and duration > 0:
+            safe_start = audio_start if 0 <= audio_start < file_size else 0
+            audio_bytes = file_size - safe_start
+            tail_margin = min(_MIN_SEEK_TAIL_BYTES, audio_bytes // 10)
+            max_offset = max(safe_start, file_size - max(tail_margin, 1))
+            ratio = min(seek_position / duration, 1.0)
+            byte_offset = min(safe_start + int(audio_bytes * ratio), max_offset)
+            self.logger.debug(
+                "Seeking to %ds/%ds: byte offset %d (file_size %d, audio_start %d)",
+                seek_position,
+                duration,
+                byte_offset,
+                file_size,
+                safe_start,
+            )
+            return byte_offset
         bit_rate = data.get("bit_rate") or 0
         if not bit_rate:
             return 0
         byte_offset = seek_position * bit_rate * 1000 // 8
+        if file_size is not None and file_size > 0:
+            tail_margin = min(_MIN_SEEK_TAIL_BYTES, file_size // 10)
+            byte_offset = min(byte_offset, max(0, file_size - max(tail_margin, 1)))
         self.logger.debug(
             "Seeking to %ds: byte offset %d (bitrate %d kbps)",
             seek_position,

@@ -3,14 +3,18 @@
 from typing import Any
 from unittest.mock import Mock, patch
 
+import plexapi
 import pytest
 import requests
 from plexapi.exceptions import BadRequest
 
+from music_assistant.constants import APPLICATION_NAME
 from music_assistant.providers.plex.helpers import (
     PlexServerAccessError,
+    configure_plex_identity,
     get_explicit,
     get_musicbrainz_id,
+    is_library_scan_finished,
     parse_plex_lyrics_payload,
     resolve_server_auth_token,
 )
@@ -118,6 +122,32 @@ def test_get_explicit(content_rating: str | None, expected: bool | None) -> None
     assert get_explicit(_plex_obj(attrib=attrib)) is expected
 
 
+def _activity(event: str, activity_type: str = "library.update.section") -> dict[str, Any]:
+    """Build a Plex activity notification."""
+    return {
+        "NotificationContainer": {
+            "type": "activity",
+            "ActivityNotification": [{"event": event, "Activity": {"type": activity_type}}],
+        }
+    }
+
+
+@pytest.mark.parametrize(
+    ("notification", "expected"),
+    [
+        (_activity("ended"), True),
+        (_activity("started"), False),
+        (_activity("updated"), False),
+        (_activity("ended", "media.generate.music.analysis"), False),
+        ({"NotificationContainer": {"type": "playing"}}, False),
+        ({}, False),
+    ],
+)
+def test_is_library_scan_finished(notification: dict[str, Any], expected: bool) -> None:
+    """Only the end of a library scan counts, not its progress or other activities."""
+    assert is_library_scan_finished(notification) is expected
+
+
 ACCOUNT_TOKEN = "account-token"
 RESOURCE_TOKEN = "resource-token"
 PLEX_URL = "http://192.168.1.10:32400"
@@ -181,6 +211,21 @@ def test_resolve_server_auth_token_skips_non_server_resource() -> None:
     """A resource with the same identifier that is not a server is ignored."""
     with pytest.raises(PlexServerAccessError):
         _resolve(_plex_account(_plex_resource(owned=False, provides="player")))
+
+
+def test_resolve_server_auth_token_owned_server_listed_as_sync() -> None:
+    """An owned Plex Media Server that plex.tv lists with provides="sync" uses the account token."""
+    resource = _plex_resource(owned=True, provides="sync")
+    resource.product = "Plex Media Server"
+    assert _resolve(_plex_account(resource)) == ACCOUNT_TOKEN
+
+
+def test_resolve_server_auth_token_skips_owned_non_server_resource() -> None:
+    """An owned device with the same identifier that is not a Plex Media Server is ignored."""
+    resource = _plex_resource(owned=True, provides="client,player")
+    resource.product = "Plexamp"
+    with pytest.raises(PlexServerAccessError):
+        _resolve(_plex_account(resource))
 
 
 def test_resolve_server_auth_token_no_matching_resource() -> None:
@@ -262,3 +307,21 @@ def test_resolve_server_auth_token_server_unreachable() -> None:
     session.get.side_effect = requests.exceptions.ConnectionError("unreachable")
     with pytest.raises(requests.exceptions.ConnectionError):
         resolve_server_auth_token(ACCOUNT_TOKEN, PLEX_URL, session, myplex_account=_plex_account())
+
+
+def test_configure_plex_identity_sets_stable_headers() -> None:
+    """Plex client headers advertise Music Assistant and the supplied stable client id."""
+    with (
+        patch.object(plexapi, "X_PLEX_PRODUCT", "plexapi"),
+        patch.object(plexapi, "X_PLEX_DEVICE_NAME", "container-hostname"),
+        patch.object(plexapi, "X_PLEX_IDENTIFIER", "02:42:ac:11:00:02"),
+        patch.dict(plexapi.BASE_HEADERS, clear=False),
+    ):
+        configure_plex_identity("stable-server-id")
+
+        assert plexapi.X_PLEX_PRODUCT == APPLICATION_NAME
+        assert plexapi.X_PLEX_DEVICE_NAME == APPLICATION_NAME
+        assert plexapi.X_PLEX_IDENTIFIER == "stable-server-id"
+        assert plexapi.BASE_HEADERS["X-Plex-Product"] == APPLICATION_NAME
+        assert plexapi.BASE_HEADERS["X-Plex-Device-Name"] == APPLICATION_NAME
+        assert plexapi.BASE_HEADERS["X-Plex-Client-Identifier"] == "stable-server-id"

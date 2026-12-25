@@ -10,12 +10,23 @@ from __future__ import annotations
 import asyncio
 from typing import TYPE_CHECKING, Any
 
-from music_assistant_models.enums import MediaType, ProviderType
-from music_assistant_models.media_items import Artist, AudioFormat, ProviderMapping, Track
+import pytest
+from music_assistant_models.config_entries import ProviderAccess
+from music_assistant_models.enums import MediaType, ProviderSharing, ProviderType
+from music_assistant_models.media_items import (
+    Artist,
+    AudioFormat,
+    Podcast,
+    PodcastEpisode,
+    ProviderMapping,
+    Track,
+)
 from music_assistant_models.unique_list import UniqueList
 
-from music_assistant.constants import DB_TABLE_PLAYLOG
+from music_assistant.constants import DB_TABLE_MEDIA_PROGRESS
+from music_assistant.controllers.music.constants import CACHE_CATEGORY_LISTINGS
 from music_assistant.mass import MusicAssistant
+from tests.common import set_music_source_access
 
 if TYPE_CHECKING:
     from music_assistant_models.auth import User
@@ -37,9 +48,16 @@ def _mappings(item_id: str) -> set[ProviderMapping]:
 
 
 async def _setup(mass: MusicAssistant, name: str) -> tuple[User, User, Track]:
-    """Create two users, each limited to one instance, and a track merged from both instances."""
-    user_a = await mass.webserver.auth.create_user(f"{name}a", provider_filter=[INSTANCE_A])
-    user_b = await mass.webserver.auth.create_user(f"{name}b", provider_filter=[INSTANCE_B])
+    """Create two users, each owning one instance, and a track merged from both instances."""
+    user_a = await mass.webserver.auth.create_user(f"{name}a")
+    user_b = await mass.webserver.auth.create_user(f"{name}b")
+    set_music_source_access(
+        mass,
+        {
+            INSTANCE_A: ProviderAccess(owner=user_a.user_id, sharing=ProviderSharing.PRIVATE),
+            INSTANCE_B: ProviderAccess(owner=user_b.user_id, sharing=ProviderSharing.PRIVATE),
+        },
+    )
     added = await mass.music.tracks.add_item_to_library(
         Track(
             item_id=f"{name}-track",
@@ -66,7 +84,7 @@ async def _setup(mass: MusicAssistant, name: str) -> tuple[User, User, Track]:
 
 async def _playlog_row(mass: MusicAssistant, track: Track, userid: str) -> dict[str, Any] | None:
     row = await mass.music.database.get_row(
-        DB_TABLE_PLAYLOG,
+        DB_TABLE_MEDIA_PROGRESS,
         {
             "item_id": track.item_id,
             "provider": "library",
@@ -136,9 +154,25 @@ class _Account:
         self.positions[prov_item_id] = position
 
 
-async def test_reporting_instance_sync_stays_on_its_account(mass: MusicAssistant) -> None:
+# b_unassigned: a freshly added instance, before it is assigned to its user
+@pytest.mark.parametrize(
+    ("sharing_a", "b_owned"),
+    [(ProviderSharing.PRIVATE, False), (ProviderSharing.MEMBERS, True)],
+    ids=["b_unassigned", "a_shared"],
+)
+async def test_reporting_instance_sync_stays_on_its_account(
+    mass: MusicAssistant, sharing_a: ProviderSharing, b_owned: bool
+) -> None:
     """A sync of one account never changes the progress of another account."""
-    _, _, track = await _setup(mass, "syncer")
+    user_a, user_b, track = await _setup(mass, "syncer")
+    access_b = ProviderAccess(owner=user_b.user_id, sharing=ProviderSharing.PRIVATE)
+    set_music_source_access(
+        mass,
+        {
+            INSTANCE_A: ProviderAccess(owner=user_a.user_id, sharing=sharing_a),
+            INSTANCE_B: access_b if b_owned else None,
+        },
+    )
     accounts = [_Account(INSTANCE_A), _Account(INSTANCE_B)]
     for account in accounts:
         mass._providers[account.instance_id] = account  # type: ignore[assignment]
@@ -155,3 +189,30 @@ async def test_reporting_instance_sync_stays_on_its_account(mass: MusicAssistant
     await asyncio.sleep(0)
 
     assert [account.positions for account in accounts] == [{}, {}]
+
+
+async def test_reporting_instance_reset_drops_the_episode_listing(mass: MusicAssistant) -> None:
+    """An episode reset reported by its provider drops the podcast's cached episodes."""
+    podcast = Podcast(
+        item_id="show", provider=INSTANCE_B, name="Show", provider_mappings=_mappings("show")
+    )
+    episode = PodcastEpisode(
+        item_id="episode",
+        provider=INSTANCE_B,
+        name="Episode",
+        position=1,
+        duration=600,
+        provider_mappings=_mappings("episode"),
+        podcast=podcast,
+    )
+    assert podcast.uri is not None
+    await mass.cache.set(
+        "episodes", ["cached"], provider=podcast.uri, category=CACHE_CATEGORY_LISTINGS
+    )
+
+    await mass.music.mark_item_unplayed(episode, provider_instance_id=INSTANCE_B)
+
+    cached = await mass.cache.get(
+        "episodes", provider=podcast.uri, category=CACHE_CATEGORY_LISTINGS
+    )
+    assert cached is None

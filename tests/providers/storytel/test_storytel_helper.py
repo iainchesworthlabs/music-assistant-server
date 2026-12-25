@@ -7,7 +7,20 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from music_assistant.providers.storytel.constants import URL_FRONTPAGE
 from music_assistant.providers.storytel.storytel_helper import StorytelAuth, StorytelHelper
+
+
+def _episode_data(**overrides: Any) -> dict[str, Any]:
+    """Return minimal Storytel podcast episode API data."""
+    data: dict[str, Any] = {
+        "consumableId": "episode-1",
+        "title": "Episode 1",
+        "duration": {"hours": 0, "minutes": 30, "seconds": 0},
+        "seriesInfo": {"id": "podcast-1", "orderInSeries": 14},
+    }
+    data.update(overrides)
+    return data
 
 
 @pytest.fixture
@@ -21,6 +34,34 @@ def helper() -> StorytelHelper:
         provider_id="storytel--test",
         provider_domain="storytel",
     )
+
+
+async def test_episode_number_is_set_from_order_in_series(helper: StorytelHelper) -> None:
+    """OrderInSeries becomes episode_number, while position keeps its own sort-order value."""
+    episode = await helper._parse_podcast_episode_item(_episode_data())
+    assert episode.episode_number == 14
+    assert episode.position == 14
+
+
+async def test_missing_order_in_series_leaves_episode_number_unset(
+    helper: StorytelHelper,
+) -> None:
+    """Without orderInSeries, episode_number stays None and position falls back to 0."""
+    data = _episode_data()
+    data["seriesInfo"] = {"id": "podcast-1"}
+    episode = await helper._parse_podcast_episode_item(data)
+    assert episode.episode_number is None
+    assert episode.position == 0
+
+
+async def test_zero_order_in_series_does_not_show_as_episode_zero(
+    helper: StorytelHelper,
+) -> None:
+    """A seriesInfo.orderInSeries of 0 is not a real episode number, so it is not displayed."""
+    data = _episode_data()
+    data["seriesInfo"] = {"id": "podcast-1", "orderInSeries": 0}
+    episode = await helper._parse_podcast_episode_item(data)
+    assert episode.episode_number is None
 
 
 def test_parse_languages_maps_name_to_iso_value() -> None:
@@ -217,3 +258,36 @@ async def test_revalidate_account_keeps_selection_when_still_fully_available(
     )
     await helper.revalidate_account()
     assert helper.languages == {"Swedish": "sv"}
+
+
+async def test_only_the_personal_recommendations_are_enabled_by_default(
+    helper: StorytelHelper,
+) -> None:
+    """The personal recommendations row is on by default, the podcast recommendations off."""
+    pages = {
+        URL_FRONTPAGE: {
+            "chips": [
+                {"id": "frontpage", "url": "https://frontpage"},
+                {"id": "podcasts", "url": "https://podcasts"},
+            ]
+        },
+        "https://frontpage": {
+            "contentBlocks": [{"id": "personal-recommendations_1", "items": [{}]}]
+        },
+        "https://podcasts": {
+            "contentBlocks": [{"id": "algorithmic-podcasts-for-you", "items": [{}]}]
+        },
+    }
+    helper._fetch_explore_page = AsyncMock(  # type: ignore[method-assign]
+        side_effect=lambda url: pages[url.split("?")[0]]
+    )
+    helper._parse_recommendation_items = AsyncMock(  # type: ignore[method-assign]
+        return_value=[MagicMock()]
+    )
+
+    folders = await helper.get_recommendations()
+
+    assert {folder.item_id: folder.enabled_by_default for folder in folders} == {
+        "storytel--test_recommendations": True,
+        "storytel--test_podcast_recommendations": False,
+    }

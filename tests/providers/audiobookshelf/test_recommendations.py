@@ -15,12 +15,12 @@ from music_assistant_models.media_items import BrowseFolder, UniqueList
 from music_assistant.providers.audiobookshelf import Audiobookshelf
 
 
-def _make_shelf() -> Mock:
-    """Create a minimal recently-added book shelf as returned by the personalized view."""
+def _make_shelf(shelf_id: AbsShelfId = AbsShelfId.RECENTLY_ADDED) -> Mock:
+    """Create a minimal book shelf as returned by the personalized view."""
     entity = Mock(spec=ShelfLibraryItemMinified)
     entity.id_ = "book1"
     shelf = Mock(spec=ShelfBook)
-    shelf.id_ = AbsShelfId.RECENTLY_ADDED
+    shelf.id_ = shelf_id
     shelf.type_ = AbsShelfType.BOOK
     shelf.entities = [entity]
     return shelf
@@ -32,6 +32,9 @@ def _stub_backend(provider: Audiobookshelf) -> AsyncMock:
     provider._client.get_library_personalized_view = view_mock  # type: ignore[method-assign]
     provider.mass.music.get_library_item_by_prov_id = AsyncMock(  # type: ignore[method-assign]
         return_value=Mock()
+    )
+    provider.mass.music.audiobooks.library_items = AsyncMock(  # type: ignore[method-assign]
+        return_value=[]
     )
     return view_mock
 
@@ -89,10 +92,26 @@ async def test_get_recommendations_row_identity(provider: Audiobookshelf) -> Non
     assert shelf_row.icon == "mdi-plus-box-multiple-outline"
     assert shelf_row.translation_key == "recently_added"
     assert shelf_row.provider == provider.instance_id
-    assert browse_row.name == "Libraries"
+    assert browse_row.name == "Library"
     assert browse_row.icon == "mdi-bookshelf"
     assert browse_row.translation_key == "library"
     assert browse_row.provider == provider.instance_id
+
+
+@pytest.mark.asyncio
+async def test_get_recommendations_enabled_by_default(provider: Audiobookshelf) -> None:
+    """Only the agreed shelves are on by default; other shelves and the browse row are off."""
+    _install_cache_mocks(provider)
+    view_mock = _stub_backend(provider)
+    view_mock.return_value = [_make_shelf(), _make_shelf(AbsShelfId.LISTEN_AGAIN)]
+
+    rows = await provider.get_recommendations()
+
+    assert {row.item_id: row.enabled_by_default for row in rows} == {
+        "recently-added": True,
+        "listen-again": False,
+        "browse": False,
+    }
 
 
 @pytest.mark.asyncio

@@ -12,9 +12,10 @@ Each group member gets one of three variants, chosen from what its board states:
 - STEREO: a two-channel E-AC-3 re-encode (the board lists fewer coded channels than the stream has).
 - PCM: the ordinary ``player@v1`` path, for everything else.
 
-Known limits of this first slice: the item is a single-item session (no queue advance or crossfade
-inside it), seeking is frame accurate rather than sample accurate for the coded side, and members
-that join mid-item get PCM only.
+Known limits of this first slice: the item is a single-item session (the queue starts the next item
+in a new one, and there is no crossfade), an E-AC-3 item that follows another item inside a PCM
+session is decoded like the rest of that session, seeking is frame accurate rather than sample
+accurate for the coded side, and members that join mid-item get PCM only.
 """
 
 from __future__ import annotations
@@ -62,6 +63,8 @@ PRIME_TIMEOUT_S = 3.0
 CLOSE_TIMEOUT_S = 1.5
 # a coded item resumed this close to its end starts over from the beginning
 RESTART_THRESHOLD_S = 2.0
+# how long after a coded item ended the queue starts the next one, in a session of its own
+CODED_ITEM_ADVANCE_DELAY_S = 0.5
 STATE_TIMEOUT_S = 3.0
 # a member that is still connected may be busy ending its previous stream: it gets this much
 # longer for its role state before it is given up on
@@ -263,7 +266,25 @@ def flush_previous_stream(client: SendspinClient) -> None:
 
 def client_support(client: SendspinClient) -> iclforge_role.IclforgePlayerSupport | None:
     """Return the role support a client stated in its hello, if any."""
-    return getattr(client.info, f"{iclforge_role.FAMILY}_support", None)
+    info = getattr(client, "info", None)
+    support = getattr(info, f"{iclforge_role.FAMILY}_support", None)
+    return support if isinstance(support, iclforge_role.IclforgePlayerSupport) else None
+
+
+def limit_chunk_size(
+    client: SendspinClient,
+    formats: list[SupportedAudioFormat] | None,
+    preferred: tuple[SendspinAudioFormat | None, AudioCodec | None],
+) -> tuple[SendspinAudioFormat | None, AudioCodec | None]:
+    """
+    Return the format to prefer for a client, see :func:`fit_chunk_limit`.
+
+    :param client: The client, whose coded role states the limit (if it has one).
+    :param formats: The formats the client lists, in its own priority order.
+    :param preferred: The (format, codec) MA would otherwise prefer.
+    """
+    support = client_support(client)
+    return fit_chunk_limit(formats or [], preferred, support.max_chunk_bytes if support else None)
 
 
 @dataclass(slots=True)
@@ -349,7 +370,7 @@ class CodedTap:
                 role = coded_role(client)
                 try:
                     if role is None:
-                        raise iclforge_role.RoleError("coded role not active")
+                        raise iclforge_role.RoleError("coded role not active")  # noqa: TRY301
                     try:
                         await role.wait_for_state(STATE_TIMEOUT_S)
                     except TimeoutError:
@@ -380,36 +401,6 @@ class CodedTap:
                 if (role := coded_role(client)) is not None:
                     role.start_stream(DATA_TYPE, self._sample_rate)
         self._sender = asyncio.create_task(self._send_loop())
-
-    async def _prime(self) -> None:
-        """Wait until every lane has its first bursts ready, so none starts behind its slot."""
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + PRIME_TIMEOUT_S
-        while loop.time() < deadline:
-            if all(
-                lane.queue.qsize() >= PRIME_BURSTS or lane.demux_done or lane.error is not None
-                for lane in self._lanes
-            ):
-                return
-            await asyncio.sleep(0.02)
-        self._logger.warning(
-            "Coded lanes not primed after %.1f s: %s",
-            PRIME_TIMEOUT_S,
-            {lane.variant.value: lane.queue.qsize() for lane in self._lanes},
-        )
-
-    def _drop_client(self, lane: _Lane, client: SendspinClient, reason: str) -> None:
-        """Take one member out of a lane and give it the PCM channel (in the background)."""
-        if client not in lane.clients:
-            return
-        lane.clients.remove(client)
-        self._logger.error(
-            "Coded %s lane: %s dropped (%s). Switching it to PCM for the rest of the item.",
-            lane.variant.value,
-            client.client_id,
-            reason,
-        )
-        self._spawn(self._to_pcm([client]))
 
     def first_play_start_us(self, now_us: int, natural_floor_us: int = 0) -> int:
         """
@@ -479,7 +470,7 @@ class CodedTap:
                         if flush:
                             self._flush_sink(client)
                         role.end_stream()
-                    except Exception as err:
+                    except Exception as err:  # noqa: BLE001
                         self._logger.warning(
                             "Ending the coded stream of %s failed: %r", client.client_id, err
                         )
@@ -491,6 +482,36 @@ class CodedTap:
                 self._logger.warning(
                     "%d coded task(s) did not stop within %.1f s", len(pending), CLOSE_TIMEOUT_S
                 )
+
+    async def _prime(self) -> None:
+        """Wait until every lane has its first bursts ready, so none starts behind its slot."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + PRIME_TIMEOUT_S
+        while loop.time() < deadline:
+            if all(
+                lane.queue.qsize() >= PRIME_BURSTS or lane.demux_done or lane.error is not None
+                for lane in self._lanes
+            ):
+                return
+            await asyncio.sleep(0.02)
+        self._logger.warning(
+            "Coded lanes not primed after %.1f s: %s",
+            PRIME_TIMEOUT_S,
+            {lane.variant.value: lane.queue.qsize() for lane in self._lanes},
+        )
+
+    def _drop_client(self, lane: _Lane, client: SendspinClient, reason: str) -> None:
+        """Take one member out of a lane and give it the PCM channel (in the background)."""
+        if client not in lane.clients:
+            return
+        lane.clients.remove(client)
+        self._logger.error(
+            "Coded %s lane: %s dropped (%s). Switching it to PCM for the rest of the item.",
+            lane.variant.value,
+            client.client_id,
+            reason,
+        )
+        self._spawn(self._to_pcm([client]))
 
     @staticmethod
     def _flush_sink(client: SendspinClient) -> None:

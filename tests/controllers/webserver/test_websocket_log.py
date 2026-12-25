@@ -4,45 +4,21 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
-import pytest
 from aiohttp import WSMessage, WSMsgType, web
 from aiohttp.test_utils import make_mocked_request
 from music_assistant_models.api import CommandMessage
 
 from music_assistant.constants import VERBOSE_LOG_LEVEL
-from music_assistant.controllers.webserver.controller import WebserverController
 from music_assistant.controllers.webserver.websocket_client import WebsocketClientHandler
 from music_assistant.helpers.api import APICommandHandler
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    import pytest
 
-    from music_assistant.mass import MusicAssistant
-
-
-@pytest.fixture
-async def webserver(mass_minimal: MusicAssistant) -> AsyncIterator[WebserverController]:
-    """Return a WebserverController with stubbed serialization dependencies."""
-    mass_minimal.metadata = SimpleNamespace(  # type: ignore[assignment]
-        compute_image_id=lambda provider, path: f"{provider}--{path}"
-    )
-    mass_minimal.translations = SimpleNamespace(  # type: ignore[assignment]
-        get_translation=lambda _key, **_kwargs: None
-    )
-    webserver = WebserverController(mass_minimal)
-    mass_minimal.webserver = webserver
-    yield webserver
-    for client in list(webserver.clients):
-        client._cancel()
-    await asyncio.gather(
-        *(client._handle_task for client in webserver.clients if client._handle_task),
-        return_exceptions=True,
-    )
-
+    from music_assistant.controllers.webserver.controller import WebserverController
 
 # made-up values, none of them is a real credential
 FAKE_PASSWORD = "made-up-password"

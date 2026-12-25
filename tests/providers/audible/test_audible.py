@@ -1,14 +1,18 @@
 """Test Audible Provider."""
 
 import json
+import logging
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import audible
+import httpx
 import pytest
 from music_assistant_models.enums import MediaType
-from music_assistant_models.media_items import PodcastEpisode
+from music_assistant_models.errors import ProviderUnavailableError, RateLimited, RetriesExhausted
+from music_assistant_models.media_items import Audiobook, PodcastEpisode, ProviderMapping
 
 from music_assistant.providers.audible import Audibleprovider
 from music_assistant.providers.audible.audible_helper import (
@@ -55,6 +59,7 @@ def provider(mass_mock: AsyncMock) -> Audibleprovider:
     manifest = MagicMock()
     manifest.domain = "audible"
     config = MagicMock()
+    config.instance_id = "audible_test"
 
     def get_value(key: str) -> str | None:
         if key == "locale":
@@ -209,6 +214,155 @@ async def test_set_last_position_without_cache(
         assert call_args["body"]["acr"] == "fetched_acr"
 
 
+@pytest.mark.parametrize(
+    ("status_code", "payload", "expected_log"),
+    [
+        (204, None, "Successfully reported position"),
+        (404, {"message": "Not found"}, "Unexpected error reporting position"),
+    ],
+)
+async def test_set_last_position_response(
+    helper: AudibleHelper,
+    caplog: pytest.LogCaptureFixture,
+    status_code: int,
+    payload: dict[str, str] | None,
+    expected_log: str,
+) -> None:
+    """Accept empty successful responses and retain Audible's HTTP error handling."""
+    asin = "B001"
+    helper._acr_cache[(asin, MediaType.AUDIOBOOK)] = "acr"
+    transport = httpx.MockTransport(lambda _: httpx.Response(status_code, json=payload))
+    async with audible.AsyncClient(
+        audible.Authenticator(), country_code="de", transport=transport
+    ) as client:
+        client.session.auth = httpx.Auth()
+        helper.client = client
+        with caplog.at_level(logging.DEBUG):
+            await helper.set_last_position(asin, 10)
+
+    assert expected_log in caplog.text
+    assert "JSON parsing failed" not in caplog.text
+
+
+def _status_error(
+    error: type[audible.exceptions.StatusError], status: int, headers: dict[str, str] | None = None
+) -> audible.exceptions.StatusError:
+    """Return the error the Audible client raises for the given HTTP status."""
+    request = httpx.Request("GET", "https://api.audible.com/1.0/library")
+    return error(httpx.Response(status, headers=headers, request=request), {"message": "refused"})
+
+
+@pytest.mark.parametrize(
+    ("library_instance", "cached_acr", "should_request_license", "should_report"),
+    [
+        ("audible_other", False, False, False),
+        ("audible_other", True, False, True),
+        ("audible_test", False, True, True),
+        (None, False, True, True),
+    ],
+    ids=["other-library", "already-licensed", "own-library", "unknown-library"],
+)
+async def test_report_audiobook_progress_across_accounts(
+    provider: Audibleprovider,
+    helper: AudibleHelper,
+    audible_client_mock: AsyncMock,
+    library_instance: str | None,
+    cached_acr: bool,
+    should_request_license: bool,
+    should_report: bool,
+) -> None:
+    """Avoid an unlicensed account's 404 while preserving valid position updates."""
+    asin = "B001"
+    book = Audiobook(
+        item_id="1",
+        provider="library",
+        name="Book",
+        provider_mappings={
+            ProviderMapping(
+                item_id=asin,
+                provider_domain="audible",
+                provider_instance=instance_id,
+                in_library=True if instance_id == library_instance else None,
+            )
+            for instance_id in ("audible_test", "audible_other")
+        },
+    )
+    provider.helper = helper
+    audible_client_mock.get.return_value = {}
+    audible_client_mock.post.return_value = {
+        "content_license": {"acr": "acr", "license_response": "https://example.com/stream"}
+    }
+    if cached_acr:
+        helper._acr_cache[(asin, MediaType.AUDIOBOOK)] = "acr"
+    elif library_instance == "audible_other":
+        audible_client_mock.post.side_effect = _status_error(audible.exceptions.NotFoundError, 404)
+
+    await provider.on_played(MediaType.AUDIOBOOK, asin, False, 30, book, is_playing=True)
+    await provider.on_played(MediaType.AUDIOBOOK, asin, False, 60, book, is_playing=True)
+
+    assert audible_client_mock.post.await_count == int(should_request_license)
+    assert audible_client_mock.put.await_count == 2 * should_report
+    if should_report:
+        audible_client_mock.put.assert_awaited_with(
+            f"lastpositions/{asin}",
+            body={"acr": "acr", "asin": asin, "position_ms": 60000},
+            response_callback=ANY,
+        )
+
+
+async def test_every_api_request_takes_a_throttler_slot(
+    helper: AudibleHelper, audible_client_mock: AsyncMock
+) -> None:
+    """Test GET, POST and PUT requests to the Audible API each take a slot of the throttler."""
+    audible_client_mock.get.return_value = {"items": []}
+    audible_client_mock.post.return_value = {
+        "content_license": {"acr": "acr", "license_response": "http://stream.url"}
+    }
+    with patch.object(
+        helper.throttler.throttler, "acquire", AsyncMock(return_value=0)
+    ) as mock_acquire:
+        await helper._call_api("library")
+        assert mock_acquire.await_count == 1
+        await helper.get_stream("B001", MediaType.PODCAST_EPISODE)
+        assert mock_acquire.await_count == 2
+        await helper.set_last_position("B001", 10, MediaType.PODCAST_EPISODE)
+        assert mock_acquire.await_count == 3
+    audible_client_mock.get.assert_awaited_once()
+    audible_client_mock.post.assert_awaited_once()
+    audible_client_mock.put.assert_awaited_once()
+
+
+async def test_rate_limit_arms_the_cooldown(
+    helper: AudibleHelper, audible_client_mock: AsyncMock
+) -> None:
+    """Test an HTTP 429 from Audible raises RateLimited and holds back the whole provider."""
+    audible_client_mock.get.side_effect = _status_error(
+        audible.exceptions.RatelimitError, 429, {"Retry-After": "30"}
+    )
+    helper.throttler.retry_attempts = 1
+
+    with pytest.raises(RateLimited) as exc_info:
+        await AudibleHelper._request.__wrapped__(helper, "get", "library")  # type: ignore[attr-defined]
+    assert exc_info.value.backoff_time == 30
+
+    with pytest.raises(ProviderUnavailableError) as call_exc_info:
+        await helper._call_api("library")
+    assert isinstance(call_exc_info.value.__cause__, RetriesExhausted)
+    assert helper.throttler.cooldown_remaining > 25
+
+
+async def test_ordinary_api_failure_is_not_a_rate_limit(
+    helper: AudibleHelper, audible_client_mock: AsyncMock
+) -> None:
+    """Test a non rate limit failure raises ProviderUnavailableError without a retry or cooldown."""
+    audible_client_mock.get.side_effect = _status_error(audible.exceptions.NotFoundError, 404)
+
+    with pytest.raises(ProviderUnavailableError, match="Audible API request failed for 'library'"):
+        await helper._call_api("library")
+    audible_client_mock.get.assert_awaited_once()
+    assert helper.throttler.cooldown_remaining == 0
+
+
 async def test_podcast_parent_fallback(helper: AudibleHelper) -> None:
     """Test podcast episode parsing handles missing parent ASIN."""
     episode_data = {
@@ -222,6 +376,31 @@ async def test_podcast_parent_fallback(helper: AudibleHelper) -> None:
 
     assert isinstance(episode, PodcastEpisode)
     assert episode.podcast.item_id == ""
+
+
+async def test_podcast_episode_release_date(helper: AudibleHelper) -> None:
+    """The publication timestamp of an episode becomes its release date."""
+    episode_data = {
+        "asin": "ep1",
+        "title": "Episode 1",
+        "relationships": [],
+        "release_date": "2022-08-21",
+        "publication_datetime": "2022-08-21T15:02:44Z",
+    }
+
+    episode = helper._parse_podcast_episode(episode_data, None, 0)
+
+    assert episode.metadata.release_date == datetime(2022, 8, 21, 15, 2, 44, tzinfo=UTC)
+
+
+async def test_audiobook_without_cover(helper: AudibleHelper) -> None:
+    """An audiobook whose product_images is null is parsed without an image."""
+    audiobook_data = {"asin": "B002V0K5FC", "title": "No Cover", "product_images": None}
+
+    book = helper._parse_audiobook(audiobook_data)
+
+    assert book.item_id == "B002V0K5FC"
+    assert not book.metadata.images
 
 
 def _mock_auth(locale: str) -> MagicMock:

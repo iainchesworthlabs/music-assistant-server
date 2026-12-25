@@ -18,15 +18,12 @@ from music_assistant_models.media_items import (
     UniqueList,
 )
 
-from music_assistant.constants import CONF_EMBY_ALBUM_ARTISTS_HEAL_PENDING
+from music_assistant.constants import CONF_EMBY_ALBUM_ARTISTS_HEAL_PENDING, DB_TABLE_FAVORITES
 from music_assistant.controllers.music.media.base import SUPPRESS_MEDIA_ITEM_UPDATES
 from music_assistant.models.music_provider import MusicProvider
 from music_assistant.providers.emby import SUPPORTED_FEATURES, EmbyProvider
-from tests.conftest import _music_mass_context
 
 if TYPE_CHECKING:
-    import pathlib
-
     from music_assistant.mass import MusicAssistant
 
 INSTANCE_ID = "emby--test123"
@@ -65,13 +62,6 @@ def _album(*artists: Artist) -> Album:
 
 
 @pytest.fixture
-async def music_mass(tmp_path: pathlib.Path) -> AsyncGenerator[MusicAssistant]:
-    """Create a fresh database-only Music Assistant instance for each test."""
-    async with _music_mass_context(tmp_path) as mass_instance:
-        yield mass_instance
-
-
-@pytest.fixture
 async def provider(music_mass: MusicAssistant) -> EmbyProvider:
     """Create an Emby provider on a real library with an album linked to a featured artist."""
     manifest = Mock()
@@ -100,7 +90,7 @@ async def provider(music_mass: MusicAssistant) -> EmbyProvider:
     )
     album.external_ids = {(ExternalID.MB_RELEASEGROUP, "mb-album")}
     db_album = await music_mass.music.albums.add_item_to_library(album)
-    await music_mass.music.albums.set_favorite(db_album.item_id, True)
+    await music_mass.music.favorites.set(MediaType.ALBUM, int(db_album.item_id), True, ["user_a"])
     music_mass.config.set(MARKER_KEY, True)
     return result
 
@@ -120,6 +110,13 @@ async def _library_album(mass: MusicAssistant) -> Album:
     return album
 
 
+async def _album_favorites(mass: MusicAssistant, album: Album) -> list[tuple[str, bool]]:
+    rows = await mass.music.database.get_rows(
+        DB_TABLE_FAVORITES, {"media_type": MediaType.ALBUM.value, "item_id": int(album.item_id)}
+    )
+    return [(row["user_id"], bool(row["favorite"])) for row in rows]
+
+
 async def _linked_artist_names(mass: MusicAssistant) -> list[str]:
     return sorted(artist.name for artist in (await _library_album(mass)).artists)
 
@@ -129,7 +126,7 @@ async def test_heal_unlinks_featured_emby_artist(
 ) -> None:
     """A featured artist only known to Emby is unlinked and the rest of the album is kept."""
     before = await _library_album(music_mass)
-    assert before.favorite is True
+    assert await _album_favorites(music_mass, before) == [("user_a", True)]
     assert before.metadata.genres == {"Rock"}
     assert before.metadata.images
     assert (ExternalID.MB_RELEASEGROUP, "mb-album") in before.external_ids
@@ -141,7 +138,7 @@ async def test_heal_unlinks_featured_emby_artist(
     assert sorted(artist.name for artist in after.artists) == ["Main"]
     assert music_mass.config.get(MARKER_KEY) is None
     assert after.name == before.name
-    assert after.favorite is True
+    assert await _album_favorites(music_mass, after) == [("user_a", True)]
     assert after.metadata.genres == before.metadata.genres
     assert after.metadata.images == before.metadata.images
     assert after.external_ids == before.external_ids

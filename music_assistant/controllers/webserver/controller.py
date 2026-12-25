@@ -12,24 +12,25 @@ import hashlib
 import html
 import inspect
 import json
+import math
 import os
 import secrets
 import socket
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from concurrent import futures
-from contextlib import aclosing
+from contextlib import aclosing, contextmanager
+from dataclasses import dataclass
 from functools import partial
-from ipaddress import ip_address
 from typing import TYPE_CHECKING, Any, Final, cast
-from urllib.parse import urlsplit
+from urllib.parse import urlparse
 
 import aiofiles
 from aiohttp import web
 from mashumaro.exceptions import MissingField
 from music_assistant_frontend import where as locate_frontend
-from music_assistant_models.api import CommandMessage
-from music_assistant_models.auth import UserRole
+from music_assistant_models.api import CommandMessage, ErrorResultMessage
+from music_assistant_models.auth import Scope, UserRole
 from music_assistant_models.config_entries import (
     ConfigActionResult,
     ConfigEntry,
@@ -38,14 +39,27 @@ from music_assistant_models.config_entries import (
 )
 from music_assistant_models.enums import ConfigEntryType, EventType
 from music_assistant_models.errors import (
+    AudioError,
+    AuthenticationFailed,
+    AuthenticationRequired,
     InsufficientPermissions,
+    InvalidCommand,
     InvalidDataError,
-    UserNotFoundError,
+    MediaNotFoundError,
+    MusicAssistantError,
+    PlayerUnavailableError,
+    ProviderUnavailableError,
+    RateLimited,
+    ResourceBusyError,
+    ResourceTemporarilyUnavailable,
+    RetriesExhausted,
 )
 from music_assistant_models.media_items.metadata import IMAGE_PROXY_ID_RESOLVER
 from music_assistant_models.translations import TRANSLATION_RESOLVER
+from yarl import URL
 
 from music_assistant.constants import (
+    APP_MA_HOST,
     CONF_AUTH_ALLOW_SELF_REGISTRATION,
     CONF_BIND_IP,
     CONF_BIND_PORT,
@@ -53,7 +67,6 @@ from music_assistant.constants import (
     DEFAULT_HOST,
     INGRESS_SERVER_PORT,
     RESOURCES_DIR,
-    SENDSPIN_SERVER_PORT,
     VERBOSE_LOG_LEVEL,
     WILDCARD_BIND_IPS,
 )
@@ -62,16 +75,24 @@ from music_assistant.controllers.webserver.helpers.ssl import (
     format_certificate_info,
     verify_ssl_certificate,
 )
-from music_assistant.helpers.api import parse_arguments, redact_json_secrets
+from music_assistant.helpers.api import (
+    api_error_message,
+    parse_arguments,
+    redact_json_secrets,
+    run_api_command,
+)
 from music_assistant.helpers.json import json_dumps, json_loads
+from music_assistant.helpers.provider_access import with_derived_provider_filter
 from music_assistant.helpers.redirect_validation import (
     build_code_redirect_url,
     is_allowed_redirect_url,
 )
+from music_assistant.helpers.throttle_retry import RequestPriority, set_request_priority
 from music_assistant.helpers.util import (
     format_ip_for_url,
     get_ip_addresses,
     get_publish_ip_candidates,
+    is_public_url,
 )
 from music_assistant.helpers.webserver import Webserver
 from music_assistant.models.core_controller import CoreController
@@ -89,15 +110,22 @@ from .helpers.auth_middleware import (
     set_impersonated_user,
 )
 from .helpers.auth_providers import BuiltinLoginProvider, get_ha_user_role
+from .helpers.login_flow import AuthTransport, RedirectTarget
+from .provider_pages import PROVIDER_PAGE_ROUTE, ProviderPageManager
 from .remote_access import RemoteAccessManager
 from .sendspin_proxy import SendspinProxyHandler
 from .websocket_client import WebsocketClientHandler
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
+    from aiohttp import ClientWebSocketResponse
+    from music_assistant_models.auth import User
     from music_assistant_models.config_entries import CoreConfig
 
     from music_assistant import MusicAssistant
     from music_assistant.helpers.api import APICommandHandler
+    from music_assistant.providers.sendspin.provider import SendspinProvider
 
 DEFAULT_SERVER_PORT = 8095
 CONF_BASE_URL = "base_url"
@@ -109,6 +137,11 @@ CONF_SSL_PRIVATE_KEY = "ssl_private_key"
 CONF_ACTION_VERIFY_SSL = "verify_ssl"
 MAX_PENDING_MSG = 512
 CANCELLATION_ERRORS: Final = (asyncio.CancelledError, futures.CancelledError)
+# Sendspin role family that carries the media commands (play/pause/volume and group switch);
+# withheld from a browser/app player whose user may not control players.
+_SENDSPIN_CONTROLLER_ROLE_FAMILY: Final = "controller"
+# Seconds a remote access session gets to sign in after its Sendspin channel opened
+_WEBRTC_SENDSPIN_SIGN_IN_TIMEOUT: Final = 10
 # A preview URL only has to survive the hop from the API response to the audio element
 # that plays it. It stays usable for the whole window rather than being single-use,
 # because players routinely re-request a media URL they have already opened.
@@ -116,6 +149,13 @@ PREVIEW_TOKEN_TTL = 60
 # Ceiling on live preview tokens. LIBRARY_READ is a guest scope, so minting is reachable by
 # every signed-in client; the cap keeps a chatty or hostile one from growing the store.
 MAX_PREVIEW_TOKENS = 500
+# The public setup endpoint creates the first admin for whoever reaches it first, so it only
+# stays open for a short while after the server starts.
+SETUP_WINDOW_MINUTES = 15
+SETUP_TIMED_OUT_MESSAGE = (
+    f"Setup was not completed within {SETUP_WINDOW_MINUTES} minutes of Music Assistant "
+    "starting. Restart Music Assistant to try again."
+)
 
 
 def _get_publish_addresses(
@@ -188,6 +228,11 @@ class WebserverController(CoreController):
         self.register_dynamic_route = self._server.register_dynamic_route
         self.unregister_dynamic_route = self._server.unregister_dynamic_route
         self.clients: set[WebsocketClientHandler] = set()
+        # The Sendspin connections this webserver forwards, keyed on the socket address
+        # each was dialed from
+        self._forwarded_sendspin_connections: dict[
+            tuple[str, int], _ForwardedSendspinConnection
+        ] = {}
         # the URL that the "auto" base_url setting resolves to, detected at setup
         self._auto_base_url: str = ""
         # whether SSL is switched on in the config, resolved at setup
@@ -204,6 +249,10 @@ class WebserverController(CoreController):
         self.auth = AuthenticationManager(self)
         self.remote_access = RemoteAccessManager(self)
         self._sendspin_proxy = SendspinProxyHandler(self)
+        self.provider_pages = ProviderPageManager(self)
+        # the first-time setup makes exactly one admin, however many attempts arrive at once
+        self._setup_lock = asyncio.Lock()
+        self._setup_deadline = time.monotonic() + SETUP_WINDOW_MINUTES * 60
         # Preview tokens keyed on the token in the URL, value is
         # (provider instance id or domain, item id, monotonic expiry).
         self._preview_tokens: dict[str, tuple[str, str, float]] = {}
@@ -247,15 +296,95 @@ class WebserverController(CoreController):
         protocol = "https" if self._ssl_active else "http"
         return f"{protocol}://{format_ip_for_url(connect_ip)}:{self.publish_port}"
 
+    def get_auth_callback_base(
+        self,
+        transport: AuthTransport,
+        *,
+        redirect_target: RedirectTarget = "server",
+        return_url: str | None = None,
+        request_host: str | None = None,
+    ) -> str:
+        """
+        Return the URL (without the callback path) a redirect sign-in returns the browser to.
+
+        :param transport: How the client that starts the sign-in reaches the server.
+        :param redirect_target: Where the client asked the browser to return to; "app" is
+            only honoured over Remote Access.
+        :param return_url: The URL the client returns to after signing in, if any.
+        :param request_host: The host (and any port) the client used to reach the server.
+        """
+        if transport is AuthTransport.REMOTE and redirect_target == "app":
+            return APP_MA_HOST
+        external_url = self.external_url
+        if not external_url:
+            return self.base_url
+        if return_url and _url_origin(return_url) in (_url_origin(external_url), APP_MA_HOST):
+            return external_url
+        # A native app returns to its own URL scheme, so look at how its connection came in
+        if transport is AuthTransport.REMOTE or (
+            request_host and request_host.lower() == urlparse(external_url).netloc.lower()
+        ):
+            return external_url
+        return self.base_url
+
     @property
-    def internal_sendspin_url(self) -> str:
-        """Return the URL to reach the in-process Sendspin server from this host."""
+    def internal_sendspin_url(self) -> str | None:
+        """Return the URL to reach the in-process Sendspin server from this host, while it is loaded."""
+        sendspin = cast("SendspinProvider | None", self.mass.get_provider("sendspin"))
+        if sendspin is None:
+            return None
         # the advertised address is not necessarily dialable here (e.g. a container or
         # NAT setup), so derive the address from what the Sendspin server actually binds to
         connect_ip = _get_internal_connect_ip(
             self.mass.streams.bind_ip, str(self.mass.streams.publish_ip)
         )
-        return f"ws://{format_ip_for_url(connect_ip)}:{SENDSPIN_SERVER_PORT}/sendspin"
+        return f"ws://{format_ip_for_url(connect_ip)}:{sendspin.server_port}/sendspin"
+
+    def internal_sendspin_url_for_user(self, user: User) -> str | None:
+        """
+        Return the internal Sendspin URL to forward a browser/app player of this user to.
+
+        A user who may not control players (such as a guest) is forwarded with the controller
+        role withheld, so its player still plays and shows what is playing but can not send
+        play/pause/volume or group-switch commands over its Sendspin connection, the same as
+        the regular player and queue commands it may not use.
+
+        :param user: The user behind the browser/app player.
+        """
+        base_url = self.internal_sendspin_url
+        if base_url is None or has_scope(user, Scope.PLAYERS_CONTROL):
+            return base_url
+        # imported here, not at module load: aiosendspin comes in as a Sendspin-provider
+        # dependency, and base_url is non-None only while that provider is loaded
+        from aiosendspin.server import WITHHOLD_ROLES_QUERY_PARAM  # noqa: PLC0415
+
+        return f"{base_url}?{WITHHOLD_ROLES_QUERY_PARAM}={_SENDSPIN_CONTROLLER_ROLE_FAMILY}"
+
+    async def internal_sendspin_url_for_webrtc_session(self, session_id: str) -> str | None:
+        """
+        Return the internal Sendspin URL for the browser/app player on a WebRTC session.
+
+        The user is the one signed in on the session's API channel. A session whose Sendspin
+        channel opens before that channel has authenticated gets a short while to sign in,
+        and this returns once it has or that time is up.
+
+        :param session_id: The WebRTC gateway session carrying the player's Sendspin channel.
+        :return: The URL, or None when the session did not sign in in time or no Sendspin
+            server runs.
+        """
+        if self.internal_sendspin_url is None:
+            self.logger.warning("No Sendspin server to connect WebRTC session %s to", session_id)
+            return None
+        try:
+            async with asyncio.timeout(_WEBRTC_SENDSPIN_SIGN_IN_TIMEOUT):
+                while (user := self._webrtc_session_user(session_id)) is None:
+                    await asyncio.sleep(0.1)
+        except TimeoutError:
+            self.logger.debug(
+                "WebRTC session %s did not sign in for its Sendspin channel", session_id
+            )
+            return None
+        return self.internal_sendspin_url_for_user(user)
 
     async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
         """Return all Config Entries for this core module (if any)."""
@@ -268,10 +397,15 @@ class WebserverController(CoreController):
         if action == CONF_ACTION_VERIFY_SSL:
             # the certificate/key are read from the stored config, so they must be saved
             # before verifying - the action no longer receives the (unsaved) form values
-            cert_info = await verify_ssl_certificate(
-                str(self.get_config_value(CONF_SSL_CERTIFICATE, "")),
-                str(self.get_config_value(CONF_SSL_PRIVATE_KEY, "")),
-            )
+            certificate = str(self.get_config_value(CONF_SSL_CERTIFICATE) or "")
+            private_key = str(self.get_config_value(CONF_SSL_PRIVATE_KEY) or "")
+            if not certificate or not private_key:
+                raise InvalidDataError(
+                    "Save the certificate and private key first, then press Verify",
+                    translation_key="ssl_not_saved",
+                    translation_owner=self.translation_owner,
+                )
+            cert_info = await verify_ssl_certificate(certificate, private_key)
             if not cert_info.is_valid:
                 # a result only ever reports success, so an unusable certificate must raise
                 raise InvalidDataError(
@@ -301,7 +435,7 @@ class WebserverController(CoreController):
         routes: list[tuple[str, str, Callable[[web.Request], Awaitable[web.StreamResponse]]]] = []
         # frontend routes
         frontend_dir = locate_frontend()
-        for filename in next(os.walk(frontend_dir))[2]:
+        for filename in await asyncio.to_thread(_list_files, frontend_dir):
             if filename.endswith(".py"):
                 continue
             filepath = os.path.join(frontend_dir, filename)
@@ -348,7 +482,6 @@ class WebserverController(CoreController):
         routes.append(("OPTIONS", "/auth/login", self._handle_cors_preflight))
         routes.append(("POST", "/auth/logout", self._handle_auth_logout))
         routes.append(("GET", "/auth/me", self._handle_auth_me))
-        routes.append(("PATCH", "/auth/me", self._handle_auth_me_update))
         routes.append(("GET", "/auth/providers", self._handle_auth_providers))
         routes.append(("GET", "/auth/authorize", self._handle_auth_authorize))
         routes.append(("GET", "/auth/callback", self._handle_auth_callback))
@@ -357,6 +490,14 @@ class WebserverController(CoreController):
         routes.append(("POST", "/setup", self._handle_setup))
         # add sendspin proxy route (authenticated WebSocket proxy to internal sendspin server)
         routes.append(("GET", "/sendspin", self._sendspin_proxy.handle_sendspin_proxy))
+        # pages providers serve, behind a short-lived address (see provider_pages.py)
+        routes.append(
+            (
+                "*",
+                f"/{PROVIDER_PAGE_ROUTE}/{{session}}/{{tail:.*}}",
+                self.provider_pages.handle_request,
+            )
+        )
         await self.auth.setup()
         # start the webserver
         if self.mass.running_as_hass_addon:
@@ -400,6 +541,7 @@ class WebserverController(CoreController):
             # Add mass object to app for use by the auth helpers
             app_state={"mass": self.mass},
             ssl_context=ssl_context,
+            response_prepare_hooks=[self.provider_pages.on_response_prepare],
         )
         # adopt what the server actually bound to: a configured port of 0 is only resolved
         # by the OS at bind time and an unavailable bind IP falls back to all interfaces
@@ -419,8 +561,12 @@ class WebserverController(CoreController):
                 "\n"
                 "    %s/setup\n"
                 "\n"
+                "The setup page stays open for %s minutes. If it times out,\n"
+                "restart Music Assistant to try again.\n"
+                "\n"
                 "################################################################################\n",
                 base_url,
+                SETUP_WINDOW_MINUTES,
             )
         else:
             self.logger.info(
@@ -430,7 +576,7 @@ class WebserverController(CoreController):
                 "Webserver available on: %s\n"
                 "\n"
                 "If this address is incorrect, see the documentation on how to configure\n"
-                "the Webserver in Settings --> System --> Webserver\n"
+                "the Webserver in Settings --> System --> Network\n"
                 "\n"
                 "################################################################################\n",
                 base_url,
@@ -443,8 +589,7 @@ class WebserverController(CoreController):
             # config parsing already dropped the invalid stored value; clear the stored
             # value too, so the setting reads back as empty and this warns only once
             self.logger.warning(
-                "External URL %r in the webserver settings is not a public http(s) URL, "
-                "clearing it",
+                "External URL %r in the network settings is not a public http(s) URL, clearing it",
                 raw_external_url,
             )
             self.mass.config.set_raw_core_config_value(self.domain, CONF_EXTERNAL_URL, None)
@@ -460,6 +605,7 @@ class WebserverController(CoreController):
         for client in set(self.clients):
             await client.disconnect()
         await self._server.close()
+        self.provider_pages.close()
         await self.auth.close()
 
     def register_websocket_client(self, client: WebsocketClientHandler) -> None:
@@ -471,107 +617,114 @@ class WebserverController(CoreController):
         self.clients.discard(client)
 
     def disconnect_websockets_for_token(self, token_id: str) -> None:
-        """Disconnect all WebSocket clients using a specific token."""
-        for client in list(self.clients):
-            if hasattr(client, "_token_id") and client._token_id == token_id:
-                username = (
-                    client._authenticated_user.username if client._authenticated_user else "unknown"
-                )
-                self.logger.warning(
-                    "Disconnecting WebSocket client due to token revocation: %s",
-                    username,
-                )
-                client._cancel()
+        """
+        Disconnect all WebSocket clients that authenticated with the given token.
+
+        :param token_id: Id of the token that is no longer valid.
+        """
+        self._disconnect_websockets(lambda client: client.token_id == token_id, "token revocation")
 
     def disconnect_websockets_for_user(self, user_id: str) -> None:
-        """Disconnect all WebSocket clients for a specific user."""
-        for client in list(self.clients):
-            if (
-                hasattr(client, "_authenticated_user")
-                and client._authenticated_user
-                and client._authenticated_user.user_id == user_id
-            ):
-                self.logger.warning(
-                    "Disconnecting WebSocket client due to user action: %s",
-                    client._authenticated_user.username,
-                )
-                client._cancel()
-
-    def update_active_user_filters(
-        self,
-        user_id: str,
-        player_filter: list[str] | None = None,
-        provider_filter: list[str] | None = None,
-    ) -> None:
         """
-        Apply updated access filters to the live sessions of a user.
+        Disconnect all WebSocket clients of the given user, and drop its provider page addresses.
 
-        Call this after the filters of a user were changed in the database, so the
-        change takes effect right away instead of only on the next connection.
+        Call this whenever the access of the user changes, so that nothing it opened before goes
+        on with the access it had.
 
-        :param user_id: ID of the user whose sessions must be updated.
-        :param player_filter: The new player filter, or None to leave it untouched.
-        :param provider_filter: The new provider filter, or None to leave it untouched.
+        :param user_id: Id of the user whose sessions must be closed.
+        """
+        self._disconnect_websockets(
+            lambda client: (
+                client.authenticated_user is not None
+                and client.authenticated_user.user_id == user_id
+            ),
+            "user action",
+        )
+        self.provider_pages.drop_user(user_id)
+
+    def update_active_user(self, user: User) -> None:
+        """
+        Apply the stored profile, preferences and player filter of a user to its live sessions.
+
+        Call this after the user was changed in the database, so the change takes effect
+        right away instead of only on the next connection. The user's own clients are sent
+        a `USER_UPDATED` event, so they can reload the user. A changed role, or a disabled
+        user, instead needs `disconnect_websockets_for_user`.
+
+        :param user: The user as just read back from the database.
         """
         for client in list(self.clients):
-            user = client._authenticated_user
-            if user is None or user.user_id != user_id:
+            live_user = client.authenticated_user
+            if live_user is None or live_user.user_id != user.user_id:
                 continue
             # updated in place: the connection's context holds this very object
-            if player_filter is not None:
-                user.player_filter[:] = player_filter
-            if provider_filter is not None:
-                user.provider_filter[:] = provider_filter
-            self.logger.debug("Updated the access filters of a live session of %s", user.username)
+            live_user.username = user.username
+            live_user.display_name = user.display_name
+            live_user.avatar_url = user.avatar_url
+            live_user.preferences = dict(user.preferences)
+            live_user.player_filter[:] = user.player_filter
+            self.logger.debug("Updated a live session of %s", live_user.username)
+        self.mass.signal_event(EventType.USER_UPDATED, object_id=user.user_id)
 
-    def set_sendspin_player_for_token(self, token: str, player_id: str) -> None:
+    @contextmanager
+    def forwarded_sendspin_connection(
+        self,
+        forwarded_ws: ClientWebSocketResponse,
+        is_own_api_connection: Callable[[WebsocketClientHandler], bool],
+    ) -> Iterator[None]:
         """
-        Set the sendspin player_id on the websocket clients holding the given token.
+        Hold this while a browser or app player is forwarded to the internal Sendspin server.
 
-        This is called by the sendspin proxy when a client connects, allowing
-        the player controller to auto-whitelist the player for that session.
-        Party guests all share one guest account, so the token (one per guest
-        device) decides which sessions (all tabs of that browser) a web player
-        belongs to, not the user.
+        The player that connects over the forwarded connection is bound to the API connections
+        of the same browser or app, which gives their user access to that player without
+        modifying the user's player filter.
 
-        :param token: The access token the sendspin proxy authenticated with.
-        :param player_id: The sendspin player ID to set.
+        :param forwarded_ws: The webserver's own connection to the internal Sendspin server.
+        :param is_own_api_connection: Returns True for an API connection of that browser or app.
         """
+        # the Sendspin server sees the connection come in from the address it was dialed from
+        dialed_from = _socket_address(forwarded_ws.get_extra_info("sockname"))
+        self._forwarded_sendspin_connections[dialed_from] = _ForwardedSendspinConnection(
+            is_own_api_connection
+        )
+        try:
+            yield
+        finally:
+            self._forwarded_sendspin_connections.pop(dialed_from, None)
+
+    def bind_forwarded_sendspin_player(
+        self, connected_from: tuple[Any, ...] | None, player_id: str
+    ) -> None:
+        """
+        Bind a Sendspin player to the API connections of the browser or app it runs in.
+
+        The Sendspin provider calls this for every client that connects to its server. Only a
+        client that came in over a connection this webserver forwards is bound.
+
+        :param connected_from: The socket address the client connected from, when known.
+        :param player_id: The id of the Sendspin player.
+        """
+        if connected_from is None:
+            return
+        forwarded = self._forwarded_sendspin_connections.get(_socket_address(connected_from))
+        if forwarded is None:
+            return
+        forwarded.player_id = player_id
         for client in list(self.clients):
-            if client._current_token != token:
-                continue
-            client._sendspin_player_id = player_id
-            self.logger.debug(
-                "Set sendspin player %s for websocket client of user %s",
-                player_id,
-                client._authenticated_user.username if client._authenticated_user else "unknown",
-            )
+            if forwarded.is_own_api_connection(client):
+                client.bind_sendspin_player(player_id)
 
-    def set_sendspin_player_for_webrtc_session(self, session_id: str, player_id: str) -> None:
+    def bind_own_sendspin_player(self, client: WebsocketClientHandler) -> None:
         """
-        Set the sendspin player_id on a websocket client for a WebRTC session.
+        Bind an API connection to the Sendspin player of the browser or app it belongs to.
 
-        This is called by the WebRTC gateway when it extracts the client_id from
-        the sendspin auth message, allowing auto-whitelisting of the player.
+        Call this when the connection signs in, as its player may have connected before it.
 
-        :param session_id: The WebRTC session ID.
-        :param player_id: The sendspin player ID to set.
+        :param client: The API connection that signed in.
         """
-        for client in list(self.clients):
-            if client._webrtc_session_id == session_id:
-                client._sendspin_player_id = player_id
-                username = (
-                    client._authenticated_user.username
-                    if client._authenticated_user
-                    else "unauthenticated"
-                )
-                self.logger.debug(
-                    "Set sendspin player %s for WebRTC session %s (user: %s)",
-                    player_id,
-                    session_id,
-                    username,
-                )
-                return
+        for forwarded in self._forwarded_sendspin_connections.values():
+            if forwarded.player_id is not None and forwarded.is_own_api_connection(client):
+                client.bind_sendspin_player(forwarded.player_id)
 
     def create_preview_url(self, provider_instance_id_or_domain: str, item_id: str) -> str:
         """
@@ -621,6 +774,13 @@ class WebserverController(CoreController):
                 await resp.write(chunk)
         return resp
 
+    def _webrtc_session_user(self, session_id: str) -> User | None:
+        """Return the authenticated user of the API session carrying a WebRTC gateway session."""
+        for client in list(self.clients):
+            if client.webrtc_session_id == session_id:
+                return client.authenticated_user
+        return None
+
     def _resolve_publish_state(
         self, bind_ip: str | None, publish_candidates: tuple[str, ...], protocol: str
     ) -> None:
@@ -662,30 +822,9 @@ class WebserverController(CoreController):
                 type=ConfigEntryType.BOOLEAN,
                 default_value=True,
                 hidden=not any(provider.domain == "hass" for provider in self.mass.providers),
+                category="account_access",
                 requires_reload=False,
             ),
-            ConfigEntry(
-                key=CONF_BASE_URL,
-                type=ConfigEntryType.STRING,
-                default_value=CONF_VALUE_AUTO,
-                requires_reload=False,
-            ),
-            ConfigEntry(
-                key=CONF_EXTERNAL_URL,
-                type=ConfigEntryType.STRING,
-                required=False,
-                requires_reload=False,
-                validate=_is_valid_external_url,
-            ),
-            ConfigEntry(
-                key=CONF_BIND_PORT,
-                type=ConfigEntryType.INTEGER,
-                default_value=DEFAULT_SERVER_PORT,
-                requires_reload=True,
-            ),
-            # the two alerts are mutually exclusive: the generic one while SSL is switched off,
-            # and the SSL specific one when a certificate failed to load and left the webserver
-            # on plain HTTP
             ConfigEntry(
                 key="webserver_warn",
                 type=ConfigEntryType.ALERT,
@@ -695,22 +834,47 @@ class WebserverController(CoreController):
                 depends_on_value=False,
             ),
             ConfigEntry(
-                key="ssl_inactive_warn",
-                type=ConfigEntryType.ALERT,
+                key=CONF_BASE_URL,
+                type=ConfigEntryType.STRING,
+                default_value=CONF_VALUE_AUTO,
+                advanced=True,
+                requires_reload=False,
+            ),
+            ConfigEntry(
+                key=CONF_EXTERNAL_URL,
+                type=ConfigEntryType.STRING,
                 required=False,
-                hidden=not self._ssl_configured or self._ssl_active,
-                depends_on=CONF_ENABLE_SSL,
+                advanced=True,
+                requires_reload=False,
+                validate=_is_valid_external_url,
+            ),
+            ConfigEntry(
+                key=CONF_BIND_PORT,
+                type=ConfigEntryType.INTEGER,
+                default_value=DEFAULT_SERVER_PORT,
+                advanced=True,
+                requires_reload=True,
             ),
             ConfigEntry(
                 key=CONF_ENABLE_SSL,
                 type=ConfigEntryType.BOOLEAN,
                 default_value=False,
+                advanced=True,
                 requires_reload=True,
+            ),
+            ConfigEntry(
+                key="ssl_inactive_warn",
+                type=ConfigEntryType.ALERT,
+                required=False,
+                hidden=not self._ssl_configured or self._ssl_active,
+                advanced=True,
+                depends_on=CONF_ENABLE_SSL,
             ),
             ConfigEntry(
                 key=CONF_SSL_CERTIFICATE,
                 type=ConfigEntryType.STRING,
                 required=False,
+                advanced=True,
                 depends_on=CONF_ENABLE_SSL,
                 requires_reload=True,
             ),
@@ -718,6 +882,7 @@ class WebserverController(CoreController):
                 key=CONF_SSL_PRIVATE_KEY,
                 type=ConfigEntryType.SECURE_STRING,
                 required=False,
+                advanced=True,
                 depends_on=CONF_ENABLE_SSL,
                 requires_reload=True,
             ),
@@ -725,6 +890,7 @@ class WebserverController(CoreController):
                 key=CONF_ACTION_VERIFY_SSL,
                 type=ConfigEntryType.ACTION,
                 action=CONF_ACTION_VERIFY_SSL,
+                advanced=True,
                 depends_on=CONF_ENABLE_SSL,
                 required=False,
             ),
@@ -811,21 +977,29 @@ class WebserverController(CoreController):
         if handler is None:
             error = f"Invalid Command: {command_msg.command}"
             self.logger.error("Unhandled JSONRPC API error: %s", error)
-            return web.Response(status=400, text=error)
+            return await self._error_response(
+                request, 400, api_error_message(command_msg.message_id, InvalidCommand(error))
+            )
 
         # Check authentication if required
-        if error_response := await self._authenticate_api_command(request, handler):
+        if error_response := await self._authenticate_api_command(
+            request, handler, command_msg.message_id
+        ):
             return error_response
+        set_request_priority(RequestPriority.NORMAL)
 
         try:
             # handle the optional impersonation argument for impersonation-enabled commands
             if handler.allow_impersonation and command_msg.args:
                 if impersonation_user := await resolve_command_impersonation(
-                    self.mass, command_msg.args
+                    self.mass, command_msg.args, handler.required_scope
                 ):
                     set_impersonated_user(impersonation_user)
-            args = parse_arguments(handler.signature, handler.type_hints, command_msg.args)
-            result: Any = handler.target(**args)
+            try:
+                args = parse_arguments(handler.signature, handler.type_hints, command_msg.args)
+            except (LookupError, TypeError, ValueError) as err:
+                return await self._invalid_arguments_response(request, command_msg, err)
+            result: Any = run_api_command(self.mass, handler, args)
             if hasattr(result, "__anext__"):
                 # handle async generator (for really large listings)
                 result = [item async for item in result]
@@ -836,20 +1010,23 @@ class WebserverController(CoreController):
             locale = _locale_from_request(request)
             await self.mass.translations.ensure_locale_loaded(locale)
             return self._localized_json_response(result, locale)
-        except InsufficientPermissions as e:
-            return web.Response(status=403, text=str(e))
-        except (InvalidDataError, UserNotFoundError) as e:
-            return web.Response(status=400, text=str(e))
+        except MusicAssistantError as e:
+            self.logger.warning("%s: %s", command_msg.command, e)
+            return await self._command_error_response(request, command_msg.message_id, e)
         except Exception as e:
             # Return clean error message without stacktrace
             error_type = type(e).__name__
             error_msg = str(e)
             error = f"{error_type}: {error_msg}"
             self.logger.exception("Error executing command %s: %s", command_msg.command, error)
-            return web.Response(status=500, text="Internal server error")
+            return await self._error_response(
+                request,
+                500,
+                ErrorResultMessage(command_msg.message_id, 999, "Internal server error"),
+            )
 
     async def _authenticate_api_command(
-        self, request: web.Request, handler: APICommandHandler
+        self, request: web.Request, handler: APICommandHandler, message_id: str
     ) -> web.Response | None:
         """
         Authenticate the request and check the handler's required scope.
@@ -859,21 +1036,24 @@ class WebserverController(CoreController):
         """
         if not (handler.authenticated or handler.required_scope):
             return None
+        auth_headers = {"WWW-Authenticate": 'Bearer realm="Music Assistant"'}
         try:
             user = await get_authenticated_user(request)
         except Exception:
             self.logger.exception("Authentication error")
-            return web.Response(
-                status=401,
-                text="Authentication failed",
-                headers={"WWW-Authenticate": 'Bearer realm="Music Assistant"'},
+            return await self._error_response(
+                request,
+                401,
+                api_error_message(message_id, AuthenticationFailed("Authentication failed")),
+                auth_headers,
             )
 
         if not user:
-            return web.Response(
-                status=401,
-                text="Authentication required",
-                headers={"WWW-Authenticate": 'Bearer realm="Music Assistant"'},
+            return await self._error_response(
+                request,
+                401,
+                api_error_message(message_id, AuthenticationRequired("Authentication required")),
+                auth_headers,
             )
 
         # Set user and token in context and check the required scope
@@ -882,13 +1062,75 @@ class WebserverController(CoreController):
         if auth_header.lower().startswith("bearer "):
             set_current_token(auth_header[7:])
         if handler.required_scope and not has_scope(user, handler.required_scope):
-            return web.Response(
-                status=403,
-                text=f"This command requires the {handler.required_scope} scope",
+            error = InsufficientPermissions(
+                f"This command requires the {handler.required_scope_label} scope"
             )
+            return await self._error_response(request, 403, api_error_message(message_id, error))
         return None
 
-    def _localized_json_response(self, result: Any, locale: str | None) -> web.Response:
+    async def _command_error_response(
+        self, request: web.Request, message_id: str, error: MusicAssistantError
+    ) -> web.Response:
+        """
+        Answer an API command that raised the given error.
+
+        :param request: The request of the command.
+        :param message_id: The id of the command.
+        :param error: The error the command raised.
+        """
+        headers = None
+        if isinstance(error, ResourceTemporarilyUnavailable) and error.backoff_time:
+            headers = {"Retry-After": str(math.ceil(error.backoff_time))}
+        return await self._error_response(
+            request, _error_status(error), api_error_message(message_id, error), headers
+        )
+
+    async def _invalid_arguments_response(
+        self, request: web.Request, command_msg: CommandMessage, error: Exception
+    ) -> web.Response:
+        """
+        Answer an API command whose arguments could not be parsed.
+
+        :param request: The request of the command.
+        :param command_msg: The command.
+        :param error: The error the argument parser raised.
+        """
+        # like the websocket, answer with the parser's own text and no translation
+        self.logger.warning("%s: %s", command_msg.command, error)
+        # str() of a KeyError quotes its message
+        details = error.args[0] if isinstance(error, KeyError) and error.args else str(error)
+        return await self._error_response(
+            request,
+            400,
+            ErrorResultMessage(command_msg.message_id, InvalidDataError.error_code, details),
+        )
+
+    async def _error_response(
+        self,
+        request: web.Request,
+        status: int,
+        error: ErrorResultMessage,
+        headers: dict[str, str] | None = None,
+    ) -> web.Response:
+        """
+        Answer an API command with an error, localized like the websocket API does.
+
+        :param request: The request of the command.
+        :param status: The HTTP status of the response.
+        :param error: The error to send in the body.
+        :param headers: Extra headers of the response.
+        """
+        locale = _locale_from_request(request)
+        await self.mass.translations.ensure_locale_loaded(locale)
+        return self._localized_json_response(error, locale, status, headers)
+
+    def _localized_json_response(
+        self,
+        result: Any,
+        locale: str | None,
+        status: int = 200,
+        headers: dict[str, str] | None = None,
+    ) -> web.Response:
         """
         Serialize a command result to a JSON response with the per-request resolvers bound.
 
@@ -896,12 +1138,12 @@ class WebserverController(CoreController):
         resolver (to localize human-readable fields) for the given locale during dict
         serialization, then resets them.
         """
-        token = IMAGE_PROXY_ID_RESOLVER.set(self.mass.metadata.compute_image_id)
+        token = IMAGE_PROXY_ID_RESOLVER.set(self.mass.metadata.get_image_proxy_id)
         token_loc = TRANSLATION_RESOLVER.set(
             partial(self.mass.translations.get_translation, locale=locale)
         )
         try:
-            return web.json_response(result, dumps=json_dumps)
+            return web.json_response(result, status=status, headers=headers, dumps=json_dumps)
         finally:
             IMAGE_PROXY_ID_RESOLVER.reset(token)
             TRANSLATION_RESOLVER.reset(token_loc)
@@ -985,8 +1227,11 @@ class WebserverController(CoreController):
             # frontend (which will take care of onboarding)
 
         if not self.auth.has_users and not is_ingress_request:
-            # non ingress request and no users yet, redirect to setup
-            return web.Response(status=302, headers={"Location": "setup"})
+            # non ingress request and no users yet, redirect to setup; the query
+            # travels along as sent, so a reload keeps a client's return_url and device_name
+            query = request.rel_url.raw_query_string
+            location = f"setup?{query}" if query else "setup"
+            return web.Response(status=302, headers={"Location": location})
 
         # Serve the Vue frontend index.html
         return await self._server.serve_static(self._index_path, request)
@@ -994,14 +1239,14 @@ class WebserverController(CoreController):
     async def _handle_login_page(self, request: web.Request) -> web.Response:
         """Handle request for login page (external client OAuth callback scenario)."""
         if not self.auth.has_users:
-            # not yet onboarded (no first admin user exists), redirect to setup
-            return_url = request.query.get("return_url", "")
-            device_name = request.query.get("device_name", "")
-            setup_url = (
-                f"/setup?return_url={return_url}&device_name={device_name}"
-                if return_url
-                else "/setup"
-            )
+            # not yet onboarded (no first admin user exists), redirect to setup with the
+            # client's hand-back, re-encoded so a return url with a query of its own survives
+            hand_back = {
+                key: value
+                for key in ("return_url", "device_name")
+                if (value := request.query.get(key))
+            }
+            setup_url = str(URL("/setup").with_query(hand_back))
             return web.Response(status=302, headers={"Location": setup_url})
         # Serve login page for external clients
         login_html_path = str(RESOURCES_DIR.joinpath("login.html"))
@@ -1070,7 +1315,7 @@ class WebserverController(CoreController):
             response_data = {
                 "success": True,
                 "token": token,
-                "user": auth_result.user.to_dict(),
+                "user": with_derived_provider_filter(self.mass, auth_result.user).to_dict(),
             }
 
             # If return_url provided, append code parameter and return as redirect_to
@@ -1142,37 +1387,7 @@ class WebserverController(CoreController):
         if not user:
             return web.Response(status=401, text="Not authenticated")
 
-        return web.json_response(user.to_dict())
-
-    async def _handle_auth_me_update(self, request: web.Request) -> web.Response:
-        """Handle request to update current user's profile."""
-        user = await get_authenticated_user(request)
-        if not user:
-            return web.Response(status=401, text="Not authenticated")
-
-        try:
-            if not request.can_read_body:
-                return web.Response(status=400, text="Body required")
-
-            body = await request.json()
-            username = body.get("username")
-            display_name = body.get("display_name")
-            avatar_url = body.get("avatar_url")
-
-            # Update user
-            updated_user = await self.auth.update_user(
-                user,
-                username=username,
-                display_name=display_name,
-                avatar_url=avatar_url,
-            )
-
-            return web.json_response({"success": True, "user": updated_user.to_dict()})
-        except Exception:
-            self.logger.exception("Error updating user profile")
-            return web.json_response(
-                {"success": False, "error": "Failed to update profile"}, status=500
-            )
+        return web.json_response(with_derived_provider_filter(self.mass, user).to_dict())
 
     async def _handle_auth_providers(self, request: web.Request) -> web.Response:
         """Handle request for available login providers."""
@@ -1204,13 +1419,15 @@ class WebserverController(CoreController):
                 if not is_valid:
                     return web.Response(status=400, text="Invalid return_url")
 
-            auth_url = await self.auth.get_authorization_url(provider_id, return_url)
-            if not auth_url:
+            started = await self.auth.get_authorization_url(provider_id, return_url)
+            if not started:
                 return web.Response(
                     status=400, text="Provider does not support OAuth or is not configured"
                 )
 
-            return web.json_response({"authorization_url": auth_url})
+            return web.json_response({"authorization_url": started[0]})
+        except RateLimited:
+            return web.Response(status=429, text="Too many sign-ins are pending, try again later")
         except Exception:
             self.logger.exception("Error during OAuth authorization")
             return web.json_response({"error": "Authorization failed"}, status=500)
@@ -1221,6 +1438,21 @@ class WebserverController(CoreController):
             code = request.query.get("code")
             state = request.query.get("state")
             provider_id = request.query.get("provider_id")
+
+            if error := request.query.get("error"):
+                if state:
+                    self.auth.pending_logins.pop(state)
+                self.logger.warning("Sign-in not completed, provider returned: %r", error[:100])
+                error_html = """
+                <html>
+                <body>
+                    <h1>Authentication Failed</h1>
+                    <p>The sign-in was cancelled or refused</p>
+                    <a href="/login">Back to Login</a>
+                </body>
+                </html>
+                """
+                return web.Response(text=error_html, content_type="text/html", status=400)
 
             if not code or not state or not provider_id:
                 return web.Response(status=400, text="code, state, and provider_id required")
@@ -1289,8 +1521,8 @@ class WebserverController(CoreController):
             """
             return web.Response(text=error_html, content_type="text/html", status=500)
 
-    async def _handle_setup_page(self, request: web.Request) -> web.Response:
-        """Handle request for first-time setup page."""
+    async def _handle_setup_page(self, request: web.Request) -> web.StreamResponse:
+        """Handle request for the first-time setup page (the frontend's account step)."""
         # Setup forwards the admin token here with no consent step, so require a trusted destination.
         return_url = request.query.get("return_url")
         if return_url:
@@ -1304,33 +1536,58 @@ class WebserverController(CoreController):
             # this should not happen, but guard anyways
             return await self._render_error_page("Setup has already been completed.")
 
-        setup_html_path = str(RESOURCES_DIR.joinpath("setup.html"))
-        async with aiofiles.open(setup_html_path) as f:
-            html_content = await f.read()
+        if not self._setup_window_open():
+            return await self._render_error_page(SETUP_TIMED_OUT_MESSAGE)
 
-        return web.Response(text=html_content, content_type="text/html")
+        # the frontend recognizes the setup page by its path and opens the setup
+        # wizard on the account step, so serve the app itself here
+        return await self._server.serve_static(self._index_path, request)
 
     async def _handle_setup(self, request: web.Request) -> web.Response:
         """Handle first-time setup request to create admin user (non-ingress only)."""
         if self.auth.has_users:
+            # a conflict tells the frontend the admin exists, so it offers the sign-in
+            # instead of another attempt
             return web.json_response(
-                {"success": False, "error": "Setup already completed"}, status=400
+                {"success": False, "error": "Setup already completed"}, status=409
+            )
+
+        if not self._setup_window_open():
+            return web.json_response(
+                {"success": False, "error": SETUP_TIMED_OUT_MESSAGE}, status=403
             )
 
         if not request.can_read_body:
             return web.Response(status=400, text="Body required")
 
-        body = await request.json()
-        username = body.get("username", "").strip()
+        try:
+            body = await request.json()
+        except json.JSONDecodeError, UnicodeDecodeError, LookupError:
+            body = None
+        # an undecodable or non-object body is a client error, not a server fault
+        if not isinstance(body, dict):
+            return web.Response(status=400, text="Invalid request body")
+        username = body.get("username", "")
         password = body.get("password", "")
+        display_name = body.get("display_name")
+        device_name = body.get("device_name")
+        if not (
+            isinstance(username, str)
+            and isinstance(password, str)
+            and (display_name is None or isinstance(display_name, str))
+            and (device_name is None or isinstance(device_name, str))
+        ):
+            return web.Response(status=400, text="Invalid request body")
+        username = username.strip()
+        display_name = (display_name or "").strip() or None
 
         # Validation
-        if not username or len(username) < 2:
+        if len(username) < 2:
             return web.json_response(
                 {"success": False, "error": "Username must be at least 2 characters"}, status=400
             )
 
-        if not password or len(password) < 8:
+        if len(password) < 8:
             return web.json_response(
                 {"success": False, "error": "Password must be at least 8 characters"}, status=400
             )
@@ -1349,15 +1606,17 @@ class WebserverController(CoreController):
                     status=500,
                 )
 
-            # Create admin user with password
-            user = await builtin_provider.create_user_with_password(
-                username, password, role=UserRole.ADMIN
+            user = await self._create_first_admin(
+                builtin_provider, username, password, display_name
             )
+            if user is None:
+                return web.json_response(
+                    {"success": False, "error": "Setup already completed"}, status=409
+                )
 
             # Create token for the new admin
-            device_name = body.get(
-                "device_name", f"Setup ({request.headers.get('User-Agent', 'Unknown')[:50]})"
-            )
+            if not device_name:
+                device_name = f"Setup ({request.headers.get('User-Agent', 'Unknown')[:50]})"
             token = await self.auth.create_token(user, device_name)
 
             self.logger.info("First admin user created: %s", username)
@@ -1366,7 +1625,7 @@ class WebserverController(CoreController):
             response_data: dict[str, Any] = {
                 "success": True,
                 "token": token,
-                "user": user.to_dict(),
+                "user": with_derived_provider_filter(self.mass, user).to_dict(),
             }
 
             # Only forward the token to a trusted destination (no consent step here).
@@ -1390,6 +1649,34 @@ class WebserverController(CoreController):
                 {"success": False, "error": f"Setup failed: {e!s}"}, status=500
             )
 
+    async def _create_first_admin(
+        self,
+        provider: BuiltinLoginProvider,
+        username: str,
+        password: str,
+        display_name: str | None,
+    ) -> User | None:
+        """
+        Create the first admin account, or return None when the server already has a user.
+
+        Attempts that arrive together are taken one at a time, so only one of them makes the admin.
+
+        :param provider: The builtin login provider that stores the password.
+        :param username: The username of the admin.
+        :param password: The password of the admin.
+        :param display_name: The display name of the admin, if any.
+        """
+        async with self._setup_lock:
+            if self.auth.has_users:
+                return None
+            return await provider.create_user_with_password(
+                username, password, role=UserRole.ADMIN, display_name=display_name
+            )
+
+    def _setup_window_open(self) -> bool:
+        """Return whether the first-time setup still accepts the first admin."""
+        return time.monotonic() < self._setup_deadline
+
     def _resolve_preview_token(self, token: str) -> tuple[str, str] | None:
         """Return the provider and item a preview token grants, or None when it is not valid."""
         if not token or not (entry := self._preview_tokens.get(token)):
@@ -1399,6 +1686,54 @@ class WebserverController(CoreController):
             del self._preview_tokens[token]
             return None
         return provider_instance_id_or_domain, item_id
+
+    def _disconnect_websockets(
+        self, predicate: Callable[[WebsocketClientHandler], bool], reason: str
+    ) -> None:
+        """
+        Disconnect every live WebSocket client the given predicate selects.
+
+        :param predicate: Returns True for each client that must be disconnected.
+        :param reason: What ended the sessions, included in the log message.
+        """
+        for client in list(self.clients):
+            if not predicate(client):
+                continue
+            user = client.authenticated_user
+            self.logger.warning(
+                "Disconnecting WebSocket client due to %s: %s",
+                reason,
+                user.username if user else "unknown",
+            )
+            client.cancel()
+
+
+def _error_status(error: MusicAssistantError) -> int:
+    """
+    Return the HTTP status that answers a command that raised the given error.
+
+    :param error: The error the command raised.
+    """
+    # music_provider imports this module through the tasks controller
+    from music_assistant.models.music_provider import ProviderStreamLimitError  # noqa: PLC0415
+
+    if isinstance(error, InsufficientPermissions):
+        return 403
+    if isinstance(error, (MediaNotFoundError, PlayerUnavailableError)):
+        return 404
+    # another stream or consumer holds what the command needs
+    if isinstance(error, (ResourceBusyError, ProviderStreamLimitError)):
+        return 409
+    if isinstance(error, RateLimited):
+        return 429
+    # a failure upstream or in our own audio processing, not in the request
+    if isinstance(error, (RetriesExhausted, AudioError)):
+        return 502
+    if isinstance(error, (ResourceTemporarilyUnavailable, ProviderUnavailableError)):
+        return 503
+    # the caller's own sign-in was checked before the command ran, so an authentication
+    # error raised by a command concerns another account (a provider's) and is no 401
+    return 400
 
 
 def _serialize_script_value(value: str) -> str:
@@ -1417,21 +1752,38 @@ def _is_valid_external_url(value: ConfigValueType) -> bool:
     """Return whether a configured external URL is empty or an http(s) URL on a public host."""
     if not value:
         return True
-    if not isinstance(value, str):
-        return False
-    try:
-        parts = urlsplit(value)
-        # reading the port raises on a malformed one (e.g. :notaport)
-        _ = parts.port
-        host = (parts.hostname or "").rstrip(".")
-    except ValueError:
-        return False
-    # query or fragment (e.g. a copied frontend route like /#/home) breaks appended links
-    if parts.scheme not in ("http", "https") or not host or parts.query or parts.fragment:
-        return False
-    try:
-        return ip_address(host).is_global
-    except ValueError:
-        pass
-    # single-label names (e.g. localhost) and mDNS names only resolve on the local network
-    return "." in host and not host.endswith(".local")
+    return isinstance(value, str) and is_public_url(value)
+
+
+def _url_origin(url: str) -> str:
+    """
+    Return the origin (scheme and host, including any port) of a URL.
+
+    :param url: The URL to get the origin of.
+    """
+    parsed = urlparse(url)
+    return f"{parsed.scheme}://{parsed.netloc}".lower()
+
+
+@dataclass
+class _ForwardedSendspinConnection:
+    """A Sendspin connection this webserver forwards for a browser or app player."""
+
+    # tells whether an API connection belongs to that browser or app
+    is_own_api_connection: Callable[[WebsocketClientHandler], bool]
+    # the player that connected over it
+    player_id: str | None = None
+
+
+def _socket_address(address: tuple[Any, ...]) -> tuple[str, int]:
+    """Return the host and port of a socket address (an IPv6 address holds more than that)."""
+    return address[0], address[1]
+
+
+def _list_files(directory: Path) -> list[str]:
+    """
+    Return the names of the files directly inside a directory.
+
+    :param directory: The directory to list.
+    """
+    return next(os.walk(directory))[2]

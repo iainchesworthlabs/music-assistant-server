@@ -22,6 +22,7 @@ MIXED_DATA = {
                 ]
             },
         },
+        {"id": "chill", "title": "Chill", "items": {"collection": []}},
     ]
 }
 FEED_DATA = {
@@ -33,12 +34,11 @@ FEED_DATA = {
                 "title": "Feed Track",
                 "duration": 180000,
                 "permalink_url": "https://soundcloud.com/artist/feed-track",
-                "user": {"id": 42},
+                "user": {"id": 42, "username": "Artist", "permalink": "artist"},
             },
         },
     ]
 }
-USER_DATA = {"id": 42, "username": "Artist", "permalink": "artist"}
 
 
 def _stub_api(provider: SoundcloudMusicProvider) -> Mock:
@@ -46,7 +46,6 @@ def _stub_api(provider: SoundcloudMusicProvider) -> Mock:
     api = Mock()
     api.get_mixed_selection = AsyncMock(return_value=MIXED_DATA)
     api.get_subscribe_feed = AsyncMock(return_value=FEED_DATA)
-    api.get_user_details = AsyncMock(return_value=USER_DATA)
     provider._soundcloud = api
     return api
 
@@ -91,10 +90,13 @@ async def test_get_recommendations_returns_rows_without_items(
     api.get_subscribe_feed.assert_not_awaited()
     assert [row.item_id for row in rows] == [
         f"{provider.instance_id}_trending-music",
+        f"{provider.instance_id}_chill",
         f"{provider.instance_id}_sc_subscribed_feed",
     ]
     assert all(len(row.items) == 0 for row in rows)
-    trending, feed = rows
+    # the first collection and the feed are on by default, later collections off
+    assert [row.enabled_by_default for row in rows] == [True, False, True]
+    trending, _, feed = rows
     assert trending.name == "Trending"
     assert trending.icon == "mdi-playlist-music"
     assert trending.provider == provider.instance_id

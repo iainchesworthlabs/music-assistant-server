@@ -10,6 +10,7 @@ from music_assistant_models.errors import ResourceTemporarilyUnavailable
 from music_assistant_models.media_items import Album, MediaItemImage, MediaItemMetadata, UniqueList
 
 from music_assistant.controllers.cache import use_cache
+from music_assistant.helpers.throttle_retry import ThrottlerManager, throttle_with_retries
 from music_assistant.models.metadata_provider import MetadataProvider
 
 if TYPE_CHECKING:
@@ -41,6 +42,10 @@ class CoverArtArchiveMetadataProvider(MetadataProvider):
     Fetches album artwork from the Cover Art Archive using MusicBrainz release group IDs.
     """
 
+    # the archive allows a client one request per second
+    # a thumbnail request must not hang on an archive outage: two attempts, then a 404
+    throttler = ThrottlerManager(rate_limit=1, period=1, retry_attempts=2, initial_backoff=2)
+
     async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
         """Return Config entries to setup this provider."""
         return ()
@@ -60,7 +65,7 @@ class CoverArtArchiveMetadataProvider(MetadataProvider):
         if not mbid:
             return None
 
-        image_url = await self._get_cover_art_url(mbid)
+        image_url = await self.get_release_group_cover_url(mbid)
         if not image_url:
             return None
 
@@ -78,16 +83,33 @@ class CoverArtArchiveMetadataProvider(MetadataProvider):
             )
         )
 
-    @use_cache(86400 * 30)
-    async def _get_cover_art_url(self, release_group_id: str) -> str | None:
+    async def resolve_image(self, path: str) -> str | None:
         """
-        Retrieve cover art URL for a release group.
+        Resolve the image of a release group, given as the image path, to its front cover URL.
+
+        :param path: MusicBrainz release group ID, or a cover URL that was already resolved.
+        :return: The cover URL, or None when the archive has no cover for the release group.
+        """
+        # album metadata stores the cover URL itself as the path, it needs no lookup
+        if path.startswith(("http://", "https://")):
+            return path
+        return await self.get_release_group_cover_url(path)
+
+    @use_cache(86400 * 30)
+    async def get_release_group_cover_url(self, release_group_id: str) -> str | None:
+        """
+        Return the URL of a release group's front cover, or None if the archive has none.
 
         :param release_group_id: MusicBrainz release group ID.
+        :raises RetriesExhausted: The archive could not be asked, even after retrying.
         """
         # the archive answers 404 only when the release group has no front cover at all, for
         # every size alike, so one request for the 1200px size is enough
-        url = f"{CAA_BASE_URL}/release-group/{release_group_id}/front-1200"
+        return await self._head_cover(f"{CAA_BASE_URL}/release-group/{release_group_id}/front-1200")
+
+    @throttle_with_retries
+    async def _head_cover(self, url: str) -> str | None:
+        """Return the URL one cover request resolves to, or None when the archive has no such cover."""
         try:
             # the archive answers with a redirect to the image file on archive.org, which is
             # often slow or down; the redirect alone tells the cover exists, so don't follow it
@@ -102,7 +124,7 @@ class CoverArtArchiveMetadataProvider(MetadataProvider):
                     return None
         except (aiohttp.ClientError, TimeoutError) as err:
             # a network failure is transient — surface it as ResourceTemporarilyUnavailable
-            # so callers degrade instead of caching "no cover art"
+            # so it is retried instead of cached as "no cover art"
             raise ResourceTemporarilyUnavailable("Cover Art Archive request failed") from err
         # any other status (5xx, 429, a redirect without a location, ...) is no answer
         # about the cover either, so it is just as transient

@@ -65,7 +65,9 @@ class TestGetSimilarTracks:
         plugin._handle_similar.assert_awaited_once_with(
             item_id="seed_id", seed_provider="spotify", limit=10, preset="balanced", diversity=0.0
         )
-        mock_mass.music.tracks.get.assert_awaited_once_with("result1", "spotify")
+        mock_mass.music.tracks.get.assert_awaited_once_with(
+            "result1", "spotify", allow_update_metadata=False, recursive=False
+        )
 
     @pytest.mark.asyncio
     async def test_falls_back_to_signatures_by_id(
@@ -158,6 +160,7 @@ class TestGetRecommendations:
         assert folder.name == "Inspired by recently played"
         assert folder.translation_key == ROW_ID
         assert folder.icon == "mdi-shimmer"
+        assert folder.enabled_by_default is True
         assert len(folder.items) == 0
         # Rows are contractually I/O-free.
         assert mock_mass.music.recently_played.await_count == 0

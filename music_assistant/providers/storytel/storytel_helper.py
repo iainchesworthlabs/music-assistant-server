@@ -48,6 +48,9 @@ from music_assistant_models.media_items import (
 from music_assistant_models.streamdetails import StreamDetails
 from yarl import URL
 
+from music_assistant.constants import DEFAULT_AUDIOBOOK_PODCAST_GENRE
+from music_assistant.helpers.podcast_parsers import get_publisher_number
+
 from .constants import (
     API_DEFAULT_RESOURCE_VERSION,
     API_ENCRYPTION_IV,
@@ -192,6 +195,7 @@ class StorytelHelper:
         """Build the standard API headers used for Storytel requests."""
         headers: dict[str, str] = {
             "Accept": "application/json",
+            # TODO: check whether this can use MASS_USER_AGENT
             "User-Agent": "MusicAssistant-Storytel/1.0",
         }
         if self._auth:
@@ -502,7 +506,6 @@ class StorytelHelper:
                     provider_instance=self.provider_id,
                 )
             },
-            favorite=False,
             total_episodes=episode_count,
         )
 
@@ -516,8 +519,7 @@ class StorytelHelper:
         if language:
             podcast.metadata.languages = UniqueList([language])
         genre = list_metadata.get("genre") or ""
-        if genre:
-            podcast.metadata.genres = {genre}
+        podcast.metadata.genres = {genre} if genre else {DEFAULT_AUDIOBOOK_PODCAST_GENRE}
         podcast.metadata.performers = set(hosts)
         latest_episode_date_text = (list_metadata.get("followingInfo") or {}).get(
             "newestItemReleaseDate"
@@ -802,6 +804,7 @@ class StorytelHelper:
                 folder_item_id=f"{self.provider_id}_recommendations",
                 folder_name="Recommended for You",
                 translation_key="recommended_for_you",
+                enabled_by_default=True,
             ):
                 folders.append(folder)
 
@@ -821,6 +824,7 @@ class StorytelHelper:
                 folder_item_id=f"{self.provider_id}_podcast_recommendations",
                 folder_name="Recommended Podcasts",
                 translation_key="recommended_podcasts",
+                enabled_by_default=False,
             ):
                 folders.append(folder)
 
@@ -843,7 +847,7 @@ class StorytelHelper:
                 stream_url = (response.get("result") or {}).get("signedUrl") or ""
                 if stream_url == "":
                     self.logger.error("No signed URL returned for %s", item_id)
-                    raise MediaNotFoundError("No signed URL returned")
+                    raise MediaNotFoundError("No signed URL returned")  # noqa: TRY301 - re-raised by except below
                 headers.pop("authorization", None)
                 headers["range"] = "bytes=0-1"
                 current_stream_url = URL(stream_url, encoded=True)
@@ -875,7 +879,9 @@ class StorytelHelper:
                         resolved_stream_url = str(current_stream_url)
                         break
                 else:
-                    raise UnplayableMediaError("Too many redirects while resolving Storytel stream")
+                    raise UnplayableMediaError(  # noqa: TRY301 - re-raised by except below
+                        "Too many redirects while resolving Storytel stream"
+                    )
         except (
             ClientError,
             ConnectionError,
@@ -893,7 +899,7 @@ class StorytelHelper:
             raise UnplayableMediaError(f"Failed to fetch stream details: {err}") from err
 
         mass_content_type: ContentType | None = parse_content_type(content_type)
-        content_duration_seconds: int = int(
+        content_duration_seconds: float = int(
             float(stream_headers.get("x-amz-meta-x-durationseconds", 0))
         )
         if content_duration_seconds == 0:
@@ -976,6 +982,7 @@ class StorytelHelper:
         *,
         block_id_prefixes: tuple[str, ...],
         folder_item_id: str,
+        enabled_by_default: bool,
         folder_name: str | None = None,
         translation_key: str | None = None,
     ) -> RecommendationFolder | None:
@@ -1030,6 +1037,7 @@ class StorytelHelper:
             icon="mdi-star-circle-outline",
             name=(folder_name or str(block.get("title") or "Recommendations")).strip(),
             translation_key=translation_key,
+            enabled_by_default=enabled_by_default,
         )
         folder.items.extend(parsed_items)
         return folder
@@ -1208,6 +1216,7 @@ class StorytelHelper:
             name=title,
             duration=duration_seconds,
             position=0,
+            episode_number=get_publisher_number(episode_number),
             provider_mappings={
                 ProviderMapping(
                     item_id=consumable_id,
@@ -1242,7 +1251,6 @@ class StorytelHelper:
                 )
             },
             publisher=publisher,
-            favorite=False,
         )
         chapters = await self._fetch_chapters(consumable_id=consumable_id)
         chapters_list = self._parse_chapters(chapters)
@@ -1303,7 +1311,6 @@ class StorytelHelper:
                     provider_instance=self.provider_id,
                 )
             },
-            favorite=False,
         )
         if authors:
             media_item.authors.set(authors)
@@ -1343,6 +1350,7 @@ class StorytelHelper:
                 )
             },
         )
+        podcast.metadata.genres = {DEFAULT_AUDIOBOOK_PODCAST_GENRE}
         cover_url = (
             (item_data.get("cover") or {}).get("url")
             if isinstance(item_data.get("cover"), dict)

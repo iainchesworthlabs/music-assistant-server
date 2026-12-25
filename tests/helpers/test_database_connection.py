@@ -4,8 +4,10 @@ import asyncio
 import logging
 import os
 import pathlib
+import sqlite3
 import time
 from collections.abc import AsyncGenerator
+from contextlib import closing
 from sqlite3 import OperationalError
 from typing import Any
 
@@ -112,6 +114,24 @@ async def test_vacuum_spills_temp_storage_to_disk(db_connection: DatabaseConnect
     assert await _get_temp_store(db_connection) == TEMP_STORE_MEMORY
 
 
+async def test_vacuum_truncates_the_wal(db_with_table: DatabaseConnection) -> None:
+    """Test that vacuum() checkpoints and truncates the WAL so compaction frees disk."""
+    blob = "x" * 1024
+    await db_with_table.upsert_many(
+        "items", [{"name": f"item{i}", "url": blob} for i in range(3000)]
+    )
+    await db_with_table.delete("items")
+
+    db_path = pathlib.Path(db_with_table.db_path)
+    wal_path = db_path.with_name(db_path.name + "-wal")
+    size_before = db_path.stat().st_size
+
+    await db_with_table.vacuum()
+
+    assert not wal_path.exists() or wal_path.stat().st_size < 64 * 1024
+    assert db_path.stat().st_size < size_before
+
+
 async def test_vacuum_restores_temp_store_on_failure(
     db_connection: DatabaseConnection,
 ) -> None:
@@ -129,6 +149,38 @@ async def test_vacuum_restores_temp_store_on_failure(
     db_connection._db.execute = original_execute  # type: ignore[method-assign]
 
     assert await _get_temp_store(db_connection) == TEMP_STORE_MEMORY
+
+
+@pytest.mark.parametrize("analyzed_rows", [None, 10])
+async def test_optimize_refreshes_missing_or_outgrown_statistics(
+    tmp_path: pathlib.Path, analyzed_rows: int | None
+) -> None:
+    """
+    Test that optimize() gives a table statistics that match its size.
+
+    The connection is new, as at startup, so no query has touched the table yet.
+    """
+    db_path = tmp_path / "stats.db"
+    with closing(sqlite3.connect(db_path)) as connection:
+        connection.execute("CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE)")
+        names = [(f"item{i}",) for i in range(1000)]
+        if analyzed_rows:
+            connection.executemany("INSERT INTO items(name) VALUES (?)", names[:analyzed_rows])
+            connection.execute("ANALYZE")
+            names = names[analyzed_rows:]
+        connection.executemany("INSERT INTO items(name) VALUES (?)", names)
+        connection.commit()
+    db = DatabaseConnection(str(db_path))
+    await db.setup()
+    try:
+        await db.optimize()
+        rows = await db.get_rows_from_query(
+            "SELECT stat FROM sqlite_stat1 WHERE tbl = 'items'", limit=0
+        )
+    finally:
+        await db.close()
+
+    assert [row["stat"].split()[0] for row in rows] == ["1000"]
 
 
 def test_sqlite_tmpdir_defaults_to_storage_path(tmp_path: pathlib.Path) -> None:
@@ -361,6 +413,56 @@ async def test_upsert_many_empty_is_noop(db_with_table: DatabaseConnection) -> N
     commits = _count_commits(db_with_table)
     await db_with_table.upsert_many("items", [])
     assert len(commits) == 0
+
+
+async def test_upsert_many_leaves_a_row_with_another_immutable_value_alone(
+    db_with_table: DatabaseConnection,
+) -> None:
+    """Test that a conflicting row is only updated when its immutable columns match."""
+    await db_with_table.insert("items", {"name": "a", "url": "http://a", "plays": 1})
+    # a different value for the immutable column leaves the whole row as is
+    untouched = await db_with_table.upsert_many(
+        "items", [{"name": "a", "url": "http://other", "plays": 2}], immutable=("plays",)
+    )
+    assert untouched == 1
+    row = await db_with_table.get_row("items", {"name": "a"})
+    assert row is not None
+    assert (row["url"], row["plays"]) == ("http://a", 1)
+    # the same value updates the row like any upsert
+    untouched = await db_with_table.upsert_many(
+        "items", [{"name": "a", "url": "http://same", "plays": 1}], immutable=("plays",)
+    )
+    assert untouched == 0
+    row = await db_with_table.get_row("items", {"name": "a"})
+    assert row is not None
+    assert (row["url"], row["plays"]) == ("http://same", 1)
+
+
+async def test_upsert_many_immutable_column_compares_null_safely(
+    db_with_table: DatabaseConnection,
+) -> None:
+    """Test that a NULL immutable value on both sides still lets the row update."""
+    await db_with_table.insert("items", {"name": "a", "url": "http://a"})
+    untouched = await db_with_table.upsert_many(
+        "items", [{"name": "a", "url": "http://b", "plays": None}], immutable=("plays",)
+    )
+    assert untouched == 0
+    row = await db_with_table.get_row("items", {"name": "a"})
+    assert row is not None
+    assert (row["url"], row["plays"]) == ("http://b", None)
+
+
+async def test_upsert_many_omitted_immutable_column_does_not_block_the_update(
+    db_with_table: DatabaseConnection,
+) -> None:
+    """Test that a row leaving out an immutable column still updates the columns it carries."""
+    await db_with_table.insert("items", {"name": "a", "url": "http://a", "plays": 1})
+    await db_with_table.upsert_many(
+        "items", [{"name": "a", "url": "http://b"}], immutable=("plays",)
+    )
+    row = await db_with_table.get_row("items", {"name": "a"})
+    assert row is not None
+    assert (row["url"], row["plays"]) == ("http://b", 1)
 
 
 def test_query_params_expands_list_values() -> None:

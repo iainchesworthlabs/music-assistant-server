@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-from types import SimpleNamespace
-from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -16,28 +14,11 @@ from music_assistant_models.auth import User, UserRole
 from music_assistant.controllers.webserver import controller as controller_module
 from music_assistant.controllers.webserver.controller import WebserverController
 
-if TYPE_CHECKING:
-    from music_assistant.mass import MusicAssistant
-
 _USER = User(user_id="user_1", username="listener", role=UserRole.USER)
 _TOKEN = "LOCAL_TEST_TOKEN"
 _TOKEN_HASH = hashlib.sha256(_TOKEN.encode()).hexdigest()
 _TOKEN_ROW = {"token_id": "token-a", "token_hash": _TOKEN_HASH}
 _BEARER = {"Authorization": f"Bearer {_TOKEN}"}
-
-
-@pytest.fixture
-def webserver(mass_minimal: MusicAssistant) -> WebserverController:
-    """Return a WebserverController with stubbed serialization dependencies."""
-    mass_minimal.metadata = SimpleNamespace(  # type: ignore[assignment]
-        compute_image_id=lambda provider, path: f"{provider}--{path}"
-    )
-    mass_minimal.translations = SimpleNamespace(  # type: ignore[assignment]
-        get_translation=lambda _key, **_kwargs: None
-    )
-    webserver = WebserverController(mass_minimal)
-    mass_minimal.webserver = webserver
-    return webserver
 
 
 async def test_logout_revokes_the_token_and_closes_its_sessions(

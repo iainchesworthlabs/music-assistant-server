@@ -8,8 +8,15 @@ from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, Mock, PropertyMock, patch
 
 import pytest
-from music_assistant_models.enums import EventType, MediaType, ProviderType
-from music_assistant_models.errors import InsufficientPermissions
+from music_assistant_models.auth import User, UserRole
+from music_assistant_models.config_entries import ProviderAccess
+from music_assistant_models.enums import (
+    EventType,
+    MediaType,
+    ProviderSharing,
+    ProviderType,
+)
+from music_assistant_models.errors import InsufficientPermissions, MediaNotFoundError
 from music_assistant_models.helpers import get_global_cache_value, set_global_cache_values
 from music_assistant_models.media_items import Album, AudioFormat, ProviderMapping, UniqueList
 
@@ -23,6 +30,7 @@ from music_assistant.models.music_provider import (
     CACHE_CATEGORY_PREV_LIBRARY_IDS,
     MusicProvider,
 )
+from tests.common import set_music_source_access
 
 # --- Helpers ---
 
@@ -58,7 +66,7 @@ def create_mock_album(
     provider_mappings: list[ProviderMapping] | None = None,
     provider: str = "library",
     name: str = "Test Album",
-    favorite: bool = False,
+    favorite: bool | None = None,
 ) -> Mock:
     """
     Create a mock Album media item.
@@ -67,7 +75,7 @@ def create_mock_album(
     :param provider_mappings: The provider mappings to set.
     :param provider: The provider string (e.g. 'library', 'spotify').
     :param name: The album name.
-    :param favorite: Whether the item is favorited.
+    :param favorite: The favorite state the source reports, None for none.
     """
     album = Mock(spec=Album)
     album.item_id = item_id
@@ -84,6 +92,23 @@ def create_mock_album(
 async def _noop_deferred_commit() -> AsyncGenerator[None]:
     """Stand-in for DatabaseConnection.deferred_commit on mocked databases."""
     yield
+
+
+def _answer_lookups_with(mass: Mock, provider_mock: Mock) -> None:
+    """
+    Let the registry answer every lookup with this provider, as the instance asked for.
+
+    A library write resolves the exact instance instead of widening to a sibling account,
+    so a provider mock needs to carry the instance_id of the mapping being written and to
+    say it is available.
+    """
+    provider_mock.available = True
+
+    def _get_provider(instance_id: str, **_kwargs: object) -> Mock:
+        provider_mock.instance_id = instance_id
+        return provider_mock
+
+    mass.get_provider.side_effect = _get_provider
 
 
 # --- Group 1: Optimistic in_library on add ---
@@ -111,6 +136,7 @@ async def test_add_item_to_library_sets_in_library_true() -> None:
 
     music_ctrl = MusicController.__new__(MusicController)
     music_ctrl.mass = mass
+    music_ctrl.genres = AsyncMock()
     mass.get_provider.return_value = provider_mock
     mass.metadata = AsyncMock()
 
@@ -144,6 +170,7 @@ async def test_add_item_to_library_sets_in_library_even_when_sync_back_disabled(
 
     music_ctrl = MusicController.__new__(MusicController)
     music_ctrl.mass = mass
+    music_ctrl.genres = AsyncMock()
     mass.get_provider.return_value = provider_mock
     mass.metadata = AsyncMock()
 
@@ -176,6 +203,7 @@ async def test_add_item_to_library_sets_in_library_even_when_edit_not_supported(
 
     music_ctrl = MusicController.__new__(MusicController)
     music_ctrl.mass = mass
+    music_ctrl.genres = AsyncMock()
     mass.get_provider.return_value = provider_mock
     mass.metadata = AsyncMock()
 
@@ -212,11 +240,15 @@ async def test_add_album_imports_tracks_when_enabled() -> None:
     provider_mock.library_sync_album_tracks_enabled.return_value = True
     sentinel = object()
     provider_mock.import_album_tracks = Mock(return_value=sentinel)
+    mass_task = asyncio.get_running_loop().create_future()
+    mass_task.set_result(None)
 
     music_ctrl = MusicController.__new__(MusicController)
     music_ctrl.mass = mass
-    mass.get_provider.return_value = provider_mock
+    music_ctrl.genres = AsyncMock()
+    _answer_lookups_with(mass, provider_mock)
     mass.metadata = AsyncMock()
+    mass.create_task.return_value = mass_task
 
     with (
         patch.object(music_ctrl, "get_controller", return_value=ctrl_mock),
@@ -247,7 +279,8 @@ async def test_add_album_does_not_import_tracks_when_disabled() -> None:
 
     music_ctrl = MusicController.__new__(MusicController)
     music_ctrl.mass = mass
-    mass.get_provider.return_value = provider_mock
+    music_ctrl.genres = AsyncMock()
+    _answer_lookups_with(mass, provider_mock)
     mass.metadata = AsyncMock()
 
     with (
@@ -292,11 +325,15 @@ async def test_add_album_only_imports_tracks_for_added_instance() -> None:
     provider_mock.library_sync_album_tracks_enabled.return_value = True
     sentinel = object()
     provider_mock.import_album_tracks = Mock(return_value=sentinel)
+    mass_task = asyncio.get_running_loop().create_future()
+    mass_task.set_result(None)
 
     music_ctrl = MusicController.__new__(MusicController)
     music_ctrl.mass = mass
-    mass.get_provider.return_value = provider_mock
+    music_ctrl.genres = AsyncMock()
+    _answer_lookups_with(mass, provider_mock)
     mass.metadata = AsyncMock()
+    mass.create_task.return_value = mass_task
 
     with (
         patch.object(music_ctrl, "get_controller", return_value=ctrl_mock),
@@ -335,6 +372,7 @@ async def test_refresh_item_preserves_in_library_state() -> None:
     # use TRACK media_type for the returned library_item to skip album-tracks branch
     returned_item = Mock()
     returned_item.media_type = MediaType.TRACK
+    returned_item.provider_mappings = set()
 
     ctrl_mock = AsyncMock()
     ctrl_mock.get_provider_item = AsyncMock(return_value=fresh_item)
@@ -344,6 +382,7 @@ async def test_refresh_item_preserves_in_library_state() -> None:
     mass = Mock()
     mass.get_provider.return_value = Mock()
     mass.metadata = AsyncMock()
+    mass.cache.delete = AsyncMock()
 
     music_ctrl = MusicController.__new__(MusicController)
     music_ctrl.mass = mass
@@ -378,6 +417,7 @@ async def test_refresh_item_preserves_in_library_false() -> None:
 
     returned_item = Mock()
     returned_item.media_type = MediaType.TRACK
+    returned_item.provider_mappings = set()
 
     ctrl_mock = AsyncMock()
     ctrl_mock.get_provider_item = AsyncMock(return_value=fresh_item)
@@ -387,6 +427,7 @@ async def test_refresh_item_preserves_in_library_false() -> None:
     mass = Mock()
     mass.get_provider.return_value = Mock()
     mass.metadata = AsyncMock()
+    mass.cache.delete = AsyncMock()
 
     music_ctrl = MusicController.__new__(MusicController)
     music_ctrl.mass = mass
@@ -421,6 +462,7 @@ async def test_refresh_item_respects_provider_set_in_library() -> None:
 
     returned_item = Mock()
     returned_item.media_type = MediaType.TRACK
+    returned_item.provider_mappings = set()
 
     ctrl_mock = AsyncMock()
     ctrl_mock.get_provider_item = AsyncMock(return_value=fresh_item)
@@ -430,6 +472,7 @@ async def test_refresh_item_respects_provider_set_in_library() -> None:
     mass = Mock()
     mass.get_provider.return_value = Mock()
     mass.metadata = AsyncMock()
+    mass.cache.delete = AsyncMock()
 
     music_ctrl = MusicController.__new__(MusicController)
     music_ctrl.mass = mass
@@ -461,6 +504,7 @@ async def test_refresh_item_non_library_item_skips_update() -> None:
 
     mass = Mock()
     mass.get_provider.return_value = Mock()
+    mass.cache.delete = AsyncMock()
 
     music_ctrl = MusicController.__new__(MusicController)
     music_ctrl.mass = mass
@@ -470,6 +514,68 @@ async def test_refresh_item_non_library_item_skips_update() -> None:
 
     assert result is fresh_item
     ctrl_mock.update_item_in_library.assert_not_called()
+
+
+async def test_refresh_item_fetches_the_item_once_from_its_provider() -> None:
+    """Refreshing a library item whose provider answers asks that provider only once."""
+    mapping = create_provider_mapping(provider_instance="spotify_1", item_id="abc")
+    library_item = create_mock_album(item_id="1", provider="library", provider_mappings=[mapping])
+    fresh_item = create_mock_album(item_id="abc", provider="spotify_1", provider_mappings=[mapping])
+
+    # use TRACK media_type for the returned library_item to skip album-tracks branch
+    returned_item = Mock()
+    returned_item.media_type = MediaType.TRACK
+    returned_item.provider_mappings = set()
+
+    ctrl_mock = AsyncMock()
+    ctrl_mock.get_provider_item = AsyncMock(return_value=fresh_item)
+    ctrl_mock.update_item_in_library = AsyncMock(return_value=returned_item)
+
+    mass = Mock()
+    mass.get_provider.return_value = Mock(instance_id="spotify_1")
+    mass.metadata = AsyncMock()
+    mass.cache.delete = AsyncMock()
+
+    music_ctrl = MusicController.__new__(MusicController)
+    music_ctrl.mass = mass
+
+    with patch.object(music_ctrl, "get_controller", return_value=ctrl_mock):
+        await music_ctrl.refresh_item(library_item)
+
+    ctrl_mock.get_provider_item.assert_awaited_once_with("abc", "spotify_1", force_refresh=True)
+    ctrl_mock.update_item_in_library.assert_awaited_once_with("1", fresh_item, overwrite=True)
+
+
+@pytest.mark.parametrize(
+    ("media_type", "cleared"), [(MediaType.TRACK, True), (MediaType.ALBUM, False)]
+)
+async def test_refresh_item_clears_the_measured_loudness_of_a_track(
+    media_type: MediaType, cleared: bool
+) -> None:
+    """Refreshing a track clears its measured loudness, refreshing an album does not."""
+    mapping = create_provider_mapping(provider_instance="spotify_1", item_id="abc")
+    item = create_mock_album(item_id="abc", provider="spotify", provider_mappings=[mapping])
+    item.media_type = media_type
+
+    ctrl_mock = AsyncMock()
+    ctrl_mock.get_provider_item = AsyncMock(return_value=item)
+
+    mass = Mock()
+    mass.get_provider.return_value = Mock()
+    mass.cache.delete = AsyncMock()
+    mass.streams.audio_analysis.delete_measured_loudness = AsyncMock()
+
+    music_ctrl = MusicController.__new__(MusicController)
+    music_ctrl.mass = mass
+
+    with patch.object(music_ctrl, "get_controller", return_value=ctrl_mock):
+        await music_ctrl.refresh_item(item)
+
+    delete = mass.streams.audio_analysis.delete_measured_loudness
+    if cleared:
+        delete.assert_awaited_once_with(item.provider_mappings)
+    else:
+        delete.assert_not_awaited()
 
 
 # --- Group 3: Sync deletions ---
@@ -911,8 +1017,10 @@ async def test_set_provider_mappings_upsert_writes_explicit_in_library(
 async def test_library_items_default_filters_in_library_only() -> None:
     """Test that library_items passes in_library_only=True by default."""
     ctrl = Mock(spec=MediaControllerBase)
+    ctrl.media_type = MediaType.TRACK
     ctrl._ensure_provider_filter = Mock(return_value=None)
     ctrl.get_library_items_by_query = AsyncMock(return_value=[])
+    ctrl.resolve_sort = MediaControllerBase.resolve_sort.__get__(ctrl)
     ctrl.library_items = MediaControllerBase.library_items.__get__(ctrl)
 
     await ctrl.library_items()
@@ -925,14 +1033,32 @@ async def test_library_items_default_filters_in_library_only() -> None:
 async def test_library_items_defaults_to_summary() -> None:
     """library_items defaults to summary=True so list endpoints return slim rows."""
     ctrl = Mock(spec=MediaControllerBase)
+    ctrl.media_type = MediaType.TRACK
     ctrl._ensure_provider_filter = Mock(return_value=None)
     ctrl.get_library_items_by_query = AsyncMock(return_value=[])
+    ctrl.resolve_sort = MediaControllerBase.resolve_sort.__get__(ctrl)
     ctrl.library_items = MediaControllerBase.library_items.__get__(ctrl)
 
     await ctrl.library_items()
 
     call_kwargs = ctrl.get_library_items_by_query.call_args[1]
     assert call_kwargs["summary"] is True
+
+
+SPOTIFY_USER = User(user_id="user-a", username="user-a", role=UserRole.USER)
+
+
+def _restrict_to_spotify(mass: Mock) -> None:
+    """Give the mocked server two private music sources, only one owned by SPOTIFY_USER."""
+    set_music_source_access(
+        mass,
+        {
+            "spotify_1": ProviderAccess(
+                owner=SPOTIFY_USER.user_id, sharing=ProviderSharing.PRIVATE
+            ),
+            "qobuz_1": ProviderAccess(owner="user-b", sharing=ProviderSharing.PRIVATE),
+        },
+    )
 
 
 def test_ensure_provider_filter_keeps_plugin_provider_mappings() -> None:
@@ -943,11 +1069,12 @@ def test_ensure_provider_filter_keeps_plugin_provider_mappings() -> None:
         Mock(instance_id="spotify_1", type=ProviderType.MUSIC),
         Mock(instance_id="smart_playlist_1", type=ProviderType.PLUGIN),
     ]
+    _restrict_to_spotify(ctrl.mass)
     ctrl._ensure_provider_filter = MediaControllerBase._ensure_provider_filter.__get__(ctrl)
 
     with patch(
         "music_assistant.controllers.music.media.base.get_current_user",
-        return_value=Mock(provider_filter=["spotify_1"]),
+        return_value=SPOTIFY_USER,
     ):
         result = ctrl._ensure_provider_filter(None)
 
@@ -964,12 +1091,13 @@ def test_ensure_provider_filter_rejects_unallowed_music_provider() -> None:
         Mock(instance_id="spotify_1", type=ProviderType.MUSIC),
         Mock(instance_id="smart_playlist_1", type=ProviderType.PLUGIN),
     ]
+    _restrict_to_spotify(ctrl.mass)
     ctrl._ensure_provider_filter = MediaControllerBase._ensure_provider_filter.__get__(ctrl)
 
     with (
         patch(
             "music_assistant.controllers.music.media.base.get_current_user",
-            return_value=Mock(provider_filter=["spotify_1"]),
+            return_value=SPOTIFY_USER,
         ),
         pytest.raises(InsufficientPermissions),
     ):
@@ -984,11 +1112,12 @@ def test_ensure_provider_filter_allows_explicit_non_music_provider() -> None:
         Mock(instance_id="spotify_1", type=ProviderType.MUSIC),
         Mock(instance_id="smart_playlist_1", type=ProviderType.PLUGIN),
     ]
+    _restrict_to_spotify(ctrl.mass)
     ctrl._ensure_provider_filter = MediaControllerBase._ensure_provider_filter.__get__(ctrl)
 
     with patch(
         "music_assistant.controllers.music.media.base.get_current_user",
-        return_value=Mock(provider_filter=["spotify_1"]),
+        return_value=SPOTIFY_USER,
     ):
         result = ctrl._ensure_provider_filter("smart_playlist_1")
 
@@ -1004,11 +1133,12 @@ def test_ensure_provider_filter_auto_allows_non_music_providers() -> None:
         Mock(instance_id="smart_playlist_1", type=ProviderType.PLUGIN),
         Mock(instance_id="meta_1", type=ProviderType.METADATA),
     ]
+    _restrict_to_spotify(ctrl.mass)
     ctrl._ensure_provider_filter = MediaControllerBase._ensure_provider_filter.__get__(ctrl)
 
     with patch(
         "music_assistant.controllers.music.media.base.get_current_user",
-        return_value=Mock(provider_filter=["spotify_1"]),
+        return_value=SPOTIFY_USER,
     ):
         result = ctrl._ensure_provider_filter(None)
 
@@ -1018,35 +1148,25 @@ def test_ensure_provider_filter_auto_allows_non_music_providers() -> None:
     assert "meta_1" in result
 
 
-def test_ensure_provider_filter_allows_explicit_metadata_provider() -> None:
-    """Explicitly requesting a metadata provider is allowed for filtered users."""
-    ctrl = Mock(spec=MediaControllerBase)
-    ctrl.mass = Mock()
-    ctrl.mass.providers = [
-        Mock(instance_id="spotify_1", type=ProviderType.MUSIC),
-        Mock(instance_id="meta_1", type=ProviderType.METADATA),
-    ]
-    ctrl._ensure_provider_filter = MediaControllerBase._ensure_provider_filter.__get__(ctrl)
-
-    with patch(
-        "music_assistant.controllers.music.media.base.get_current_user",
-        return_value=Mock(provider_filter=["spotify_1"]),
-    ):
-        result = ctrl._ensure_provider_filter("meta_1")
-
-    assert result == ["meta_1"]
+def _mock_provider_lookup(providers: dict[str, Mock]) -> Mock:
+    """Return a get_provider mock that resolves exact instances only, like the real one does."""
+    for instance_id, provider in providers.items():
+        provider.instance_id = instance_id
+        provider.available = True
+    return Mock(side_effect=lambda instance, **_kwargs: providers.get(instance))
 
 
 def test_select_provider_id_prefers_allowed_music_over_plugin() -> None:
     """Test that allowed music mappings are preferred over plugin mappings."""
     ctrl = Mock(spec=MediaControllerBase)
     ctrl.mass = Mock()
-    ctrl.mass.get_provider = Mock(
-        side_effect=lambda instance: {
+    ctrl.mass.get_provider = _mock_provider_lookup(
+        {
             "smart_playlist_1": Mock(type=ProviderType.PLUGIN),
             "spotify_1": Mock(type=ProviderType.MUSIC),
-        }.get(instance)
+        }
     )
+    _restrict_to_spotify(ctrl.mass)
     ctrl._select_provider_id = MediaControllerBase._select_provider_id.__get__(ctrl)
 
     item = create_mock_album(
@@ -1066,7 +1186,7 @@ def test_select_provider_id_prefers_allowed_music_over_plugin() -> None:
 
     with patch(
         "music_assistant.controllers.music.media.base.get_current_user",
-        return_value=Mock(provider_filter=["spotify_1"]),
+        return_value=SPOTIFY_USER,
     ):
         provider_instance, provider_item = ctrl._select_provider_id(item)
 
@@ -1078,12 +1198,13 @@ def test_select_provider_id_falls_back_to_plugin_when_no_allowed_music() -> None
     """Test that plugin mapping is selected if no allowed music mapping exists."""
     ctrl = Mock(spec=MediaControllerBase)
     ctrl.mass = Mock()
-    ctrl.mass.get_provider = Mock(
-        side_effect=lambda instance: {
+    ctrl.mass.get_provider = _mock_provider_lookup(
+        {
             "smart_playlist_1": Mock(type=ProviderType.PLUGIN),
             "qobuz_1": Mock(type=ProviderType.MUSIC),
-        }.get(instance)
+        }
     )
+    _restrict_to_spotify(ctrl.mass)
     ctrl._select_provider_id = MediaControllerBase._select_provider_id.__get__(ctrl)
 
     item = create_mock_album(
@@ -1103,12 +1224,80 @@ def test_select_provider_id_falls_back_to_plugin_when_no_allowed_music() -> None
 
     with patch(
         "music_assistant.controllers.music.media.base.get_current_user",
-        return_value=Mock(provider_filter=["spotify_1"]),
+        return_value=SPOTIFY_USER,
     ):
         provider_instance, provider_item = ctrl._select_provider_id(item)
 
     assert provider_instance == "smart_playlist_1"
     assert provider_item == "plugin_item"
+
+
+def test_select_provider_id_refuses_an_item_only_on_hidden_sources() -> None:
+    """A user with no mapping of their own can not reach the item at all."""
+    ctrl = Mock(spec=MediaControllerBase)
+    ctrl.mass = Mock()
+    ctrl.mass.get_provider = _mock_provider_lookup({"qobuz_1": Mock(type=ProviderType.MUSIC)})
+    _restrict_to_spotify(ctrl.mass)
+    ctrl._select_provider_id = MediaControllerBase._select_provider_id.__get__(ctrl)
+
+    item = create_mock_album(
+        provider_mappings=[
+            create_provider_mapping(
+                provider_instance="qobuz_1",
+                provider_domain="qobuz",
+                item_id="music_item",
+            )
+        ]
+    )
+
+    with (
+        patch(
+            "music_assistant.controllers.music.media.base.get_current_user",
+            return_value=SPOTIFY_USER,
+        ),
+        pytest.raises(MediaNotFoundError) as err,
+    ):
+        ctrl._select_provider_id(item)
+
+    assert err.value.translation_key == "media_not_available_for_user"
+
+
+def test_select_provider_id_keeps_an_allowed_mapping_next_to_a_hidden_one() -> None:
+    """A restricted user still gets the mapping on their own music source."""
+    ctrl = Mock(spec=MediaControllerBase)
+    ctrl.mass = Mock()
+    ctrl.mass.get_provider = _mock_provider_lookup(
+        {
+            "qobuz_1": Mock(type=ProviderType.MUSIC),
+            "spotify_1": Mock(type=ProviderType.MUSIC),
+        }
+    )
+    _restrict_to_spotify(ctrl.mass)
+    ctrl._select_provider_id = MediaControllerBase._select_provider_id.__get__(ctrl)
+
+    item = create_mock_album(
+        provider_mappings=[
+            create_provider_mapping(
+                provider_instance="qobuz_1",
+                provider_domain="qobuz",
+                item_id="hidden_item",
+            ),
+            create_provider_mapping(
+                provider_instance="spotify_1",
+                provider_domain="spotify",
+                item_id="music_item",
+            ),
+        ]
+    )
+
+    with patch(
+        "music_assistant.controllers.music.media.base.get_current_user",
+        return_value=SPOTIFY_USER,
+    ):
+        provider_instance, provider_item = ctrl._select_provider_id(item)
+
+    assert provider_instance == "spotify_1"
+    assert provider_item == "music_item"
 
 
 @pytest.fixture
@@ -1126,6 +1315,9 @@ async def test_select_provider_id_prefers_highest_priority_mapping(reverse: bool
     """The subscribed non-streaming source wins over a mapping added by provider matching."""
     ctrl = Mock(spec=MediaControllerBase)
     ctrl.mass = Mock()
+    ctrl.mass.get_provider = _mock_provider_lookup(
+        {"spotify_1": Mock(type=ProviderType.MUSIC), "gpodder_1": Mock(type=ProviderType.MUSIC)}
+    )
     ctrl._select_provider_id = MediaControllerBase._select_provider_id.__get__(ctrl)
 
     mappings = [
@@ -1160,6 +1352,9 @@ def test_select_provider_id_breaks_priority_ties_deterministically(reverse: bool
     """Mappings of equal priority resolve to the same mapping regardless of order."""
     ctrl = Mock(spec=MediaControllerBase)
     ctrl.mass = Mock()
+    ctrl.mass.get_provider = _mock_provider_lookup(
+        {"tidal_1": Mock(type=ProviderType.MUSIC), "spotify_1": Mock(type=ProviderType.MUSIC)}
+    )
     ctrl._select_provider_id = MediaControllerBase._select_provider_id.__get__(ctrl)
 
     mappings = [
@@ -1314,6 +1509,7 @@ async def test_provider_sync_suppresses_per_item_events() -> None:
     with (
         patch.object(MusicController, "active_sync_tasks", new_callable=PropertyMock) as tasks,
         patch.object(music_ctrl, "_queue_database_cleanup_task"),
+        patch.object(music_ctrl, "cleanup_library_shortcuts", Mock()),
     ):
         tasks.return_value = []
         await run_sync()
@@ -1365,3 +1561,61 @@ async def test_concurrent_add_rechecks_match_inside_lock() -> None:
     assert all(result is library_item for result in results)
     ctrl._add_library_item.assert_awaited_once()
     ctrl._update_library_item.assert_awaited_once()
+
+
+def test_select_provider_id_never_substitutes_another_account_of_the_same_service() -> None:
+    """An allowed mapping whose instance is unavailable is not served by a sibling account."""
+    ctrl = Mock(spec=MediaControllerBase)
+    ctrl.mass = Mock()
+    ctrl.mass.get_provider = _mock_provider_lookup(
+        {
+            "spotify_1": Mock(type=ProviderType.MUSIC),
+            "spotify_2": Mock(type=ProviderType.MUSIC),
+        }
+    )
+    ctrl.mass.get_provider("spotify_1").available = False
+    _restrict_to_spotify(ctrl.mass)
+    ctrl._select_provider_id = MediaControllerBase._select_provider_id.__get__(ctrl)
+
+    item = create_mock_album(
+        provider_mappings=[
+            create_provider_mapping(
+                provider_instance="spotify_1", provider_domain="spotify", item_id="music_item"
+            ),
+        ]
+    )
+
+    with (
+        patch(
+            "music_assistant.controllers.music.media.base.get_current_user",
+            return_value=SPOTIFY_USER,
+        ),
+        pytest.raises(MediaNotFoundError),
+    ):
+        ctrl._select_provider_id(item)
+
+
+def test_select_provider_id_skips_a_down_account_for_an_unrestricted_user() -> None:
+    """Without a source filter the first mapping with a loaded instance serves, not a down one."""
+    ctrl = Mock(spec=MediaControllerBase)
+    ctrl.mass = Mock()
+    down = Mock(type=ProviderType.MUSIC)
+    ctrl.mass.get_provider = _mock_provider_lookup(
+        {"spotify_1": down, "spotify_2": Mock(type=ProviderType.MUSIC)}
+    )
+    down.available = False
+    ctrl._select_provider_id = MediaControllerBase._select_provider_id.__get__(ctrl)
+    item = create_mock_album(
+        provider_mappings=[
+            create_provider_mapping(
+                provider_instance=instance, provider_domain="spotify", item_id=f"{instance}_item"
+            )
+            for instance in ("spotify_1", "spotify_2")
+        ]
+    )
+
+    with patch("music_assistant.controllers.music.media.base.get_current_user", return_value=None):
+        assert ctrl._select_provider_id(item) == ("spotify_2", "spotify_2_item")
+        ctrl.mass.get_provider = _mock_provider_lookup({})
+        with pytest.raises(MediaNotFoundError):
+            ctrl._select_provider_id(item)
